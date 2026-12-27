@@ -8,6 +8,8 @@
  *   vkprobe <library> heap-push   the same, table indices pushed with the draw data
  *   vkprobe <library> heap-far    as heap-push, tables at the end of a million-slot heap
  *   vkprobe <library> heap-mixed  as heap-push, images and buffers in one table of same-size slots
+ *   vkprobe <library> heap-embedded  as heap-push, the sampler given with the pipeline, one null descriptor
+ *   vkprobe <library> heap-own    sixteen passes, each told by a pushed index which small set is its own
  *
  * <library> is a driver (libvulkan_lvp.so, libMoltenVK.dylib, ...) or a Vulkan
  * loader. The probe opens that one file and nothing else, so it reaches no
@@ -323,6 +325,7 @@ static VkPhysicalDeviceVulkan13Features enabled13;
 static VkPhysicalDeviceVulkan14Features enabled14;
 static VkPhysicalDeviceMaintenance5Features enabled_m5;
 static VkPhysicalDeviceDescriptorHeapFeaturesEXT enabled_heap;
+static VkPhysicalDeviceRobustness2FeaturesKHR enabled_robust;
 static int heap_ready;
 
 static void read_heap_properties(void) {
@@ -355,7 +358,14 @@ static void open_device(int want_heap) {
         CHAIN(enabled_heap, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT);
         names[count++] = "VK_EXT_descriptor_heap";
     }
+    const char *robust = has_extension("VK_KHR_robustness2") ? "VK_KHR_robustness2" : has_extension("VK_EXT_robustness2") ? "VK_EXT_robustness2" : NULL;
+    if (want_heap && robust) {
+        CHAIN(enabled_robust, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR);
+        names[count++] = robust;
+    }
     vkGetPhysicalDeviceFeatures2(gpu, &enabled);
+    enabled_robust.robustBufferAccess2 = VK_FALSE;
+    enabled_robust.robustImageAccess2 = VK_FALSE;
     /* Everything the device offers stays on, except what needs more care than a probe gives. */
     enabled.features.robustBufferAccess = VK_FALSE;
     enabled11.protectedMemory = VK_FALSE;
@@ -538,10 +548,18 @@ static const VkSamplerCreateInfo sampler_info[2] = {
 
 /* ---- what the shaders must write ---- */
 
+static int all_clamp;                      /* both samplers are the clamping one */
+static uint32_t null_picture = UINT32_MAX; /* this image's descriptor is a null one: it reads zeros */
+static uint32_t shown_texel(uint32_t image, uint32_t x, uint32_t y) { return image == null_picture ? 0 : texel_at(image, x, y); }
+#define OWN_PASSES 16u
+static uint32_t own_slot(uint32_t pass) { return (pass * 7 + 2) % OWN_PASSES; }
+static uint32_t own_picture(uint32_t slot) { return (slot * 13 + 5) % NIMG; }
+static uint32_t own_words(uint32_t slot) { return (slot * 29 + 7) % NBUF; }
+
 static int check_compute(void) {
     uint32_t wrong = 0, first = UINT32_MAX;
     for (uint32_t i = 0; i < CELLS; i++) {
-        uint32_t want = (i * 2654435761u) ^ word_at(i % NBUF, i & 3) ^ (texel_at((i * 7 + 3) % NIMG, i & 3, (i >> 2) & 3) * 31u) ^ SALT;
+        uint32_t want = (i * 2654435761u) ^ word_at(i % NBUF, i & 3) ^ (shown_texel((i * 7 + 3) % NIMG, i & 3, (i >> 2) & 3) * 31u) ^ SALT;
         uint32_t got;
         memcpy(&got, (char *)result.host + i * 4, 4);
         if (got != want) { wrong++; if (first == UINT32_MAX) first = i; }
@@ -556,14 +574,28 @@ static int check_compute(void) {
     return wrong == 0;
 }
 
+static int check_own(void) {
+    uint32_t wrong = 0, first = UINT32_MAX;
+    for (uint32_t i = 0; i < OWN_PASSES * 64; i++) {
+        uint32_t slot = own_slot(i / 64);
+        uint32_t want = (i * 2654435761u) ^ word_at(own_words(slot), i & 3) ^ (texel_at(own_picture(slot), i & 3, (i >> 2) & 3) * 31u) ^ SALT;
+        uint32_t got;
+        memcpy(&got, (char *)result.host + i * 4, 4);
+        if (got != want) { wrong++; if (first == UINT32_MAX) first = i; }
+    }
+    if (wrong) printf("passes: %u of %u words wrong, first at %u (pass %u)\n", wrong, OWN_PASSES * 64, first, first / 64);
+    else printf("passes: %u of %u words right, %u passes each with its own set\n", OWN_PASSES * 64, OWN_PASSES * 64, OWN_PASSES);
+    return wrong == 0;
+}
+
 static int check_draw(void) {
     uint32_t wrong = 0, first = UINT32_MAX, worst = 0, sum = 2166136261u;
     const uint8_t *got = readback.host;
     for (uint32_t y = 0; y < SIDE; y++)
         for (uint32_t x = 0; x < SIDE; x++) {
             uint32_t cell = x + y * SIDE, image = (cell * 5 + 1) % NIMG;
-            uint32_t tx = (x & 1) ? (((x >> 1) & 1) ? 0 : 3) : (y & 3);
-            uint32_t t = texel_at(image, tx, (x >> 2) & 3);
+            uint32_t tx = (x & 1) ? ((((x >> 1) & 1) && !all_clamp) ? 0 : 3) : (y & 3);
+            uint32_t t = shown_texel(image, tx, (x >> 2) & 3);
             int bad = 0;
             for (uint32_t c = 0; c < 4; c++) {
                 uint32_t g = got[cell * 4 + c], w = (t >> (8 * c)) & 255, d = g > w ? g - w : w - g;
@@ -590,6 +622,9 @@ static VkShaderModule module_of(const uint32_t *code, size_t bytes) {
 struct mappings { VkShaderDescriptorSetAndBindingMappingInfoEXT compute, pixel; };
 
 static VkPipeline compute_pipeline, draw_pipeline;
+static const uint32_t *pixel_code = spv_pixel;
+static size_t pixel_bytes = sizeof spv_pixel;
+static const char *pixel_entry = "ps_main";
 
 /* `layout` and `maps` exclude each other: sets, or heaps. */
 static void make_pipelines(VkPipelineLayout layout, const struct mappings *maps) {
@@ -605,7 +640,7 @@ static void make_pipelines(VkPipelineLayout layout, const struct mappings *maps)
     VkPipelineShaderStageCreateInfo stages[2] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = module_of(spv_vertex, sizeof spv_vertex), .pName = "vs_main" },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = maps ? &maps->pixel : NULL, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-          .module = module_of(spv_pixel, sizeof spv_pixel), .pName = "ps_main" } };
+          .module = module_of(pixel_code, pixel_bytes), .pName = pixel_entry } };
     VkPipelineVertexInputStateCreateInfo vertex = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     VkPipelineInputAssemblyStateCreateInfo assembly = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
     VkViewport viewport = { 0, 0, SIDE, SIDE, 0, 1 };
@@ -740,7 +775,7 @@ static void test_sets(int late) {
 
 /* ---- descriptor heaps ---- */
 
-enum heap_mode { HEAP_CONST, HEAP_PUSH, HEAP_FAR, HEAP_MIXED };
+enum heap_mode { HEAP_CONST, HEAP_PUSH, HEAP_FAR, HEAP_MIXED, HEAP_EMBEDDED, HEAP_OWN };
 
 static VkDescriptorSetAndBindingMappingEXT constant_mapping(uint32_t set, uint32_t offset, uint32_t stride) {
     VkDescriptorSetAndBindingMappingEXT m = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT, .descriptorSet = set, .firstBinding = 0, .bindingCount = 1,
@@ -765,13 +800,19 @@ static void test_heap(enum heap_mode mode) {
     const VkPhysicalDeviceDescriptorHeapPropertiesEXT *h = &heap_props;
     uint64_t image_size = h->imageDescriptorSize, buffer_size = h->bufferDescriptorSize, sampler_size = h->samplerDescriptorSize;
     if (!image_size || !buffer_size || !sampler_size) finish("FAIL", "a descriptor size is zero");
-    if (h->maxPushDataSize < 32) finish("SKIP", "pushed data limited to %llu bytes", (unsigned long long)h->maxPushDataSize);
+    /* VKPROBE_PUSH_BYTES: how many bytes are pushed (32 unless given). The
+     * four table indices are its last 16 bytes, wherever that is. */
+    uint32_t push_bytes = getenv("VKPROBE_PUSH_BYTES") ? (uint32_t)atoi(getenv("VKPROBE_PUSH_BYTES")) : 32;
+    if (push_bytes < 32 || push_bytes > 1024 || push_bytes % 4) finish("SKIP", "VKPROBE_PUSH_BYTES must be a multiple of 4 from 32 to 1024");
+    if (h->maxPushDataSize < push_bytes) finish("SKIP", "pushed data limited to %llu bytes, %u asked", (unsigned long long)h->maxPushDataSize, push_bytes);
     make_resources();
 
     /* To test the probe itself on a driver whose own values are trivial:
      * a larger heap alignment and reserved range than it asks for. */
     uint64_t forced_align = getenv("VKPROBE_FORCE_ALIGN") ? strtoull(getenv("VKPROBE_FORCE_ALIGN"), NULL, 0) : 0;
     uint64_t forced_reserve = getenv("VKPROBE_FORCE_RESERVE") ? strtoull(getenv("VKPROBE_FORCE_RESERVE"), NULL, 0) : 0;
+    uint64_t most = h->maxResourceHeapSize; /* VKPROBE_FORCE_MAX_HEAP: as if the driver took no larger heap */
+    if (getenv("VKPROBE_FORCE_MAX_HEAP") && strtoull(getenv("VKPROBE_FORCE_MAX_HEAP"), NULL, 0) < most) most = strtoull(getenv("VKPROBE_FORCE_MAX_HEAP"), NULL, 0);
 
     /* Resource heap: [gap][tables][result][reserved]. In the far mode the
      * gap makes the heap as large as a million buffer descriptors, or as
@@ -782,11 +823,13 @@ static void test_heap(enum heap_mode mode) {
     uint64_t slot = buffer_size > image_size ? buffer_size : image_size;
     uint64_t used = mode == HEAP_MIXED ? (2 * NBUF + 1) * slot : align_up(NIMG * image_size, buffer_size) + (NBUF + 1) * buffer_size;
     uint64_t reserved = align_up(h->minResourceHeapReservedRange > forced_reserve ? h->minResourceHeapReservedRange : forced_reserve, slot);
-    uint64_t gap = 8 * slot;
+    /* The small sets of the passes of heap-own: [image][buffer], one after the other, ahead of the tables. */
+    uint64_t own_buffer_at = align_up(image_size, buffer_size), own_stride = align_up(own_buffer_at + buffer_size, slot), at_own = 8 * slot;
+    uint64_t gap = at_own + OWN_PASSES * own_stride;
     if (mode == HEAP_FAR) {
         uint64_t total = (uint64_t)FAR_SLOTS * buffer_size;
-        if (total > h->maxResourceHeapSize) total = h->maxResourceHeapSize / slot * slot;
-        if (total < gap + used + reserved) finish("SKIP", "the largest heap (%llu bytes) is too small", (unsigned long long)h->maxResourceHeapSize);
+        if (total > most) total = most / slot * slot;
+        if (total < gap + used + reserved) finish("SKIP", "the largest heap (%llu bytes) is too small", (unsigned long long)most);
         gap = (total - used - reserved) / slot * slot;
     }
     uint64_t at_images, at_buffers, at_result, image_step, buffer_step;
@@ -798,7 +841,7 @@ static void test_heap(enum heap_mode mode) {
         at_result = at_buffers + NBUF * buffer_size;
     }
     uint64_t at_reserved = align_up(at_result + buffer_size, slot), heap_size = at_reserved + reserved;
-    if (heap_size > h->maxResourceHeapSize) finish("SKIP", "the heap needs %llu bytes, the driver allows %llu", (unsigned long long)heap_size, (unsigned long long)h->maxResourceHeapSize);
+    if (heap_size > most) finish("SKIP", "the heap needs %llu bytes, the driver allows %llu", (unsigned long long)heap_size, (unsigned long long)most);
     if (at_result + buffer_size > UINT32_MAX) finish("SKIP", "offsets past 4 GiB");
     printf("resource_heap_bytes: %llu (images at %llu, buffers at %llu, reserved %llu at %llu)\n", (unsigned long long)heap_size,
         (unsigned long long)at_images, (unsigned long long)at_buffers, (unsigned long long)reserved, (unsigned long long)at_reserved);
@@ -809,7 +852,8 @@ static void test_heap(enum heap_mode mode) {
     char *heap_host = (char *)heap.host + shift;
 
     /* Sampler heap: three unused slots, the two samplers, then the reserved range. */
-    uint64_t at_samplers = 3 * sampler_size, sampler_reserved = align_up(h->minSamplerHeapReservedRange > forced_reserve ? h->minSamplerHeapReservedRange : forced_reserve, sampler_size);
+    uint64_t at_samplers = 3 * sampler_size, sampler_least = mode == HEAP_EMBEDDED ? h->minSamplerHeapReservedRangeWithEmbedded : h->minSamplerHeapReservedRange;
+    uint64_t sampler_reserved = align_up(sampler_least > forced_reserve ? sampler_least : forced_reserve, sampler_size);
     uint64_t at_sampler_reserved = at_samplers + 2 * sampler_size, sampler_heap_size = at_sampler_reserved + sampler_reserved;
     if (sampler_heap_size > h->maxSamplerHeapSize) finish("SKIP", "the sampler heap needs %llu bytes, the driver allows %llu", (unsigned long long)sampler_heap_size, (unsigned long long)h->maxSamplerHeapSize);
     uint64_t sampler_align = h->samplerHeapAlignment > forced_align ? h->samplerHeapAlignment : forced_align ? forced_align : 1;
@@ -832,6 +876,11 @@ static void test_heap(enum heap_mode mode) {
         infos[NIMG + b] = (VkResourceDescriptorInfoEXT){ .sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT, .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .data = { .pAddressRange = &ranges[b] } };
         where[NIMG + b] = (VkHostAddressRangeEXT){ (b < NBUF ? heap_host + at_buffers + b * buffer_step : heap_host + at_result), buffer_size };
     }
+    if (mode == HEAP_EMBEDDED && enabled_robust.nullDescriptor) {
+        null_picture = NIMG - 1;
+        infos[null_picture].data.pImage = NULL;
+    }
+    printf("null_descriptor: %s\n", null_picture != UINT32_MAX ? "one image written as null" : mode == HEAP_EMBEDDED ? "not offered" : "not tried");
     /* To test the probe itself: 1 swaps two descriptors (some answers must
      * then be wrong), 2 breaks a rule a validation layer must report. */
     int broken = getenv("VKPROBE_BREAK") ? atoi(getenv("VKPROBE_BREAK")) : 0;
@@ -840,28 +889,55 @@ static void test_heap(enum heap_mode mode) {
     CHECK(vkWriteResourceDescriptorsEXT(device, NIMG + NBUF + 1, infos, where));
     VkHostAddressRangeEXT sampler_where[2] = { { sampler_host + at_samplers, sampler_size }, { sampler_host + at_samplers + sampler_size, sampler_size } };
     CHECK(vkWriteSamplerDescriptorsEXT(device, 2, sampler_info, sampler_where));
+    if (mode == HEAP_OWN) {
+        static VkResourceDescriptorInfoEXT own[2 * OWN_PASSES];
+        static VkHostAddressRangeEXT own_where[2 * OWN_PASSES];
+        for (uint32_t q = 0; q < OWN_PASSES; q++) {
+            own[2 * q] = infos[own_picture(q)];
+            own_where[2 * q] = (VkHostAddressRangeEXT){ heap_host + at_own + q * own_stride, image_size };
+            own[2 * q + 1] = infos[NIMG + own_words(q)];
+            own_where[2 * q + 1] = (VkHostAddressRangeEXT){ heap_host + at_own + q * own_stride + own_buffer_at, buffer_size };
+        }
+        CHECK(vkWriteResourceDescriptorsEXT(device, 2 * OWN_PASSES, own, own_where));
+    }
     printf("write_descriptors_ms: %.3f\n", now_ms() - t);
 
-    /* Pushed data: the shader's 16 bytes, then one table index per table.
+    /* Pushed data: the shader's 16 bytes first; the last 16 bytes are the
+     * table indices (the passes' sets, buffers, images, samplers).
      * The mixed table has one index: both arrays start from it, one slot apart. */
-    uint32_t pushed[8] = { NBUF, NIMG, SALT, 0, (uint32_t)(at_buffers / buffer_size), (uint32_t)(at_images / image_size), (uint32_t)(at_samplers / sampler_size), 0 };
+    static uint32_t pushed[256];
+    const uint32_t own_at = push_bytes - 16, buffers_at = push_bytes - 12, images_at = push_bytes - 8, samplers_at = push_bytes - 4;
+    for (uint32_t w = 0; w < push_bytes / 4; w++) pushed[w] = 0xabab0000u + w;
+    pushed[0] = NBUF; pushed[1] = NIMG; pushed[2] = SALT; pushed[3] = 0;
+    pushed[own_at / 4] = 0;
+    pushed[buffers_at / 4] = (uint32_t)(at_buffers / buffer_size);
+    pushed[images_at / 4] = (uint32_t)(at_images / image_size);
+    pushed[samplers_at / 4] = (uint32_t)(at_samplers / sampler_size);
     VkDescriptorSetAndBindingMappingEXT compute_maps[3], pixel_maps[2];
     if (mode == HEAP_CONST) {
         compute_maps[0] = constant_mapping(0, (uint32_t)at_buffers, (uint32_t)buffer_size);
         compute_maps[1] = constant_mapping(1, (uint32_t)at_images, (uint32_t)image_size);
         pixel_maps[1] = constant_mapping(3, (uint32_t)at_samplers, (uint32_t)sampler_size);
     } else if (mode == HEAP_MIXED) {
-        pushed[4] = (uint32_t)(at_buffers / slot);
-        compute_maps[0] = pushed_mapping(0, 16, (uint32_t)slot);
+        pushed[buffers_at / 4] = (uint32_t)(at_buffers / slot);
+        compute_maps[0] = pushed_mapping(0, buffers_at, (uint32_t)slot);
         compute_maps[0].sourceData.pushIndex.heapArrayStride = (uint32_t)(2 * slot);
         compute_maps[1] = compute_maps[0];
         compute_maps[1].descriptorSet = 1;
         compute_maps[1].sourceData.pushIndex.heapOffset = (uint32_t)slot;
-        pixel_maps[1] = pushed_mapping(3, 24, (uint32_t)sampler_size);
+        pixel_maps[1] = pushed_mapping(3, samplers_at, (uint32_t)sampler_size);
     } else {
-        compute_maps[0] = pushed_mapping(0, 16, (uint32_t)buffer_size);
-        compute_maps[1] = pushed_mapping(1, 20, (uint32_t)image_size);
-        pixel_maps[1] = pushed_mapping(3, 24, (uint32_t)sampler_size);
+        compute_maps[0] = pushed_mapping(0, buffers_at, (uint32_t)buffer_size);
+        compute_maps[1] = pushed_mapping(1, images_at, (uint32_t)image_size);
+        pixel_maps[1] = pushed_mapping(3, samplers_at, (uint32_t)sampler_size);
+    }
+    if (mode == HEAP_EMBEDDED) {
+        /* The sampler is part of the pipeline: no sampler descriptor is read.
+         * Only a sampler that is not an array may be given so. */
+        pixel_code = spv_pixel_fixed; pixel_bytes = sizeof spv_pixel_fixed; pixel_entry = "ps_fixed";
+        pixel_maps[1] = constant_mapping(5, 0, (uint32_t)sampler_size);
+        pixel_maps[1].sourceData.constantOffset.pEmbeddedSampler = &sampler_info[0];
+        all_clamp = 1;
     }
     pixel_maps[0] = compute_maps[1];
     compute_maps[2] = constant_mapping(2, (uint32_t)at_result, (uint32_t)buffer_size);
@@ -873,8 +949,45 @@ static void test_heap(enum heap_mode mode) {
     VkBindHeapInfoEXT bind = { .sType = VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT, .heapRange = { heap.address + shift, heap_size }, .reservedRangeOffset = at_reserved, .reservedRangeSize = reserved };
     VkBindHeapInfoEXT bind_samplers = { .sType = VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT, .heapRange = { sampler_heap.address + sampler_shift, sampler_heap_size },
         .reservedRangeOffset = at_sampler_reserved, .reservedRangeSize = sampler_reserved };
-    VkPushDataInfoEXT push = { .sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, .offset = 0, .data = { pushed, sizeof pushed } };
+    VkPushDataInfoEXT push = { .sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, .offset = 0, .data = { pushed, push_bytes } };
+    printf("pushed_bytes: %u\n", push_bytes);
     if (broken == 2) bind.reservedRangeOffset = heap_size + 4096;
+
+    if (mode == HEAP_OWN) {
+        /* Sixteen passes of one pipeline. Each is told its number and which set is its own
+         * by two small pushes; the heaps and the rest of the pushed data stay as they are. */
+        VkDescriptorSetAndBindingMappingEXT own_maps[3];
+        own_maps[0] = pushed_mapping(4, own_at, (uint32_t)own_stride);
+        own_maps[0].sourceData.pushIndex.heapOffset = (uint32_t)at_own;
+        own_maps[0].sourceData.pushIndex.heapArrayStride = (uint32_t)image_size;
+        own_maps[1] = pushed_mapping(4, own_at, (uint32_t)own_stride);
+        own_maps[1].firstBinding = 1;
+        own_maps[1].sourceData.pushIndex.heapOffset = (uint32_t)(at_own + own_buffer_at);
+        own_maps[1].sourceData.pushIndex.heapArrayStride = (uint32_t)buffer_size;
+        own_maps[2] = compute_maps[2];
+        VkShaderDescriptorSetAndBindingMappingInfoEXT own_info = { .sType = VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT, .mappingCount = 3, .pMappings = own_maps };
+        VkPipelineCreateFlags2CreateInfo heap_flag = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, .flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT };
+        VkComputePipelineCreateInfo c = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .pNext = &heap_flag,
+            .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &own_info, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                       .module = module_of(spv_own, sizeof spv_own), .pName = "cs_own" } };
+        VkPipeline own_pipeline;
+        CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &c, NULL, &own_pipeline));
+        VkCommandBuffer cb = begin();
+        vkCmdBindSamplerHeapEXT(cb, &bind_samplers);
+        vkCmdBindResourceHeapEXT(cb, &bind);
+        vkCmdPushDataEXT(cb, &push);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, own_pipeline);
+        for (uint32_t k = 0; k < OWN_PASSES; k++) {
+            uint32_t pass = (k * 5 + 3) % OWN_PASSES, slot_of_pass = own_slot(pass);
+            VkPushDataInfoEXT number = { .sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, .offset = 12, .data = { &pass, 4 } };
+            VkPushDataInfoEXT which = { .sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, .offset = own_at, .data = { &slot_of_pass, 4 } };
+            vkCmdPushDataEXT(cb, &number);
+            vkCmdPushDataEXT(cb, &which);
+            vkCmdDispatch(cb, 1, 1, 1);
+        }
+        printf("passes_ms: %.2f\n", run(cb));
+        finish(check_own() ? "PASS" : "FAIL", "%u passes through heaps, each told its own set of two descriptors by a pushed index", OWN_PASSES);
+    }
 
     VkCommandBuffer cb = begin();
     vkCmdBindSamplerHeapEXT(cb, &bind_samplers);
@@ -894,13 +1007,14 @@ static void test_heap(enum heap_mode mode) {
     ok &= check_draw();
     finish(ok ? "PASS" : "FAIL", "%u descriptors through heaps, %s", NBUF + NIMG + 1 + 2,
         mode == HEAP_CONST ? "tables at constant offsets" : mode == HEAP_PUSH ? "table indices pushed" :
-        mode == HEAP_FAR ? "table indices pushed, tables at the end of a large heap" : "one table of mixed types, its index pushed");
+        mode == HEAP_FAR ? "table indices pushed, tables at the end of a large heap" : mode == HEAP_MIXED ? "one table of mixed types, its index pushed" :
+        "table indices pushed, the sampler embedded in the pipeline");
 }
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc != 3) {
-        fprintf(stderr, "usage: vkprobe <library> info|sets|sets-late|heap-const|heap-push|heap-far|heap-mixed\n");
+        fprintf(stderr, "usage: vkprobe <library> info|sets|sets-late|heap-const|heap-push|heap-far|heap-mixed|heap-embedded|heap-own\n");
         return 2;
     }
     test_name = argv[2];
@@ -918,6 +1032,8 @@ int main(int argc, char **argv) {
     if (strcmp(test_name, "heap-push") == 0) { open_device(1); test_heap(HEAP_PUSH); }
     if (strcmp(test_name, "heap-far") == 0) { open_device(1); test_heap(HEAP_FAR); }
     if (strcmp(test_name, "heap-mixed") == 0) { open_device(1); test_heap(HEAP_MIXED); }
+    if (strcmp(test_name, "heap-embedded") == 0) { open_device(1); test_heap(HEAP_EMBEDDED); }
+    if (strcmp(test_name, "heap-own") == 0) { open_device(1); test_heap(HEAP_OWN); }
     fprintf(stderr, "unknown test %s\n", test_name);
     return 2;
 }

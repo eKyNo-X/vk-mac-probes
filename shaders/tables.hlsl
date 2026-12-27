@@ -41,6 +41,19 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     result[i] = (i * 2654435761u) ^ w ^ (texel_word(c) * 31u) ^ counts.salt;
 }
 
+// Compute, one small set per pass: the set holds one image and one buffer,
+// and the pass is told which of many such sets is its own. `pad` is the
+// number of the pass; each writes 64 words of its own.
+Texture2D<float4> own_picture : register(t0, space4);
+StructuredBuffer<uint> own_words : register(t1, space4);
+
+[numthreads(64, 1, 1)]
+void cs_own(uint3 id : SV_DispatchThreadID) {
+    uint i = counts.pad * 64 + id.x;
+    float4 c = own_picture.Load(int3(i & 3, (i >> 2) & 3, 0));
+    result[i] = (i * 2654435761u) ^ own_words[i & 3] ^ (texel_word(c) * 31u) ^ counts.salt;
+}
+
 // Draw: one triangle over the whole target, no vertex buffer.
 float4 vs_main(uint v : SV_VertexID) : SV_Position {
     return float4(float((v << 1) & 2) * 2.0 - 1.0, float(v & 2) * 2.0 - 1.0, 0.0, 1.0);
@@ -57,4 +70,17 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target0 {
     float u = (float((x & 1) ? 4 : (y & 3)) + 0.5) / 4.0;
     float v = (float((x >> 2) & 3) + 0.5) / 4.0;
     return pictures[NonUniformResourceIndex(p)].SampleLevel(samplers[NonUniformResourceIndex(s)], float2(u, v), 0.0);
+}
+
+// The same picture through one sampler that is not an array: the kind a
+// pipeline can be given whole, with no sampler descriptor to read.
+SamplerState fixed_sampler : register(s0, space5);
+
+float4 ps_fixed(float4 pos : SV_Position) : SV_Target0 {
+    uint x = uint(pos.x), y = uint(pos.y);
+    uint cell = x + y * SIDE;
+    uint p = (cell * 5 + 1) % counts.images;
+    float u = (float((x & 1) ? 4 : (y & 3)) + 0.5) / 4.0;
+    float v = (float((x >> 2) & 3) + 0.5) / 4.0;
+    return pictures[NonUniformResourceIndex(p)].SampleLevel(fixed_sampler, float2(u, v), 0.0);
 }

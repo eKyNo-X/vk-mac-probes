@@ -60,6 +60,7 @@ else
     say "chip: $(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo 2>/dev/null | head -1)"
 fi
 say "compiler: $(cc --version 2>&1 | head -1)"
+say "tar: $(tar --version 2>&1 | head -1)"
 
 # ---- build: each program apart, so that one failure does not stop the rest ----
 section "build"
@@ -171,7 +172,7 @@ while IFS= read -r lib; do
     if command -v lipo >/dev/null 2>&1; then say "driver_$n architectures: $(lipo -archs "$lib" 2>&1)"; fi
 done < "$list"
 
-tests="info sets sets-late heap-const heap-push heap-mixed heap-far"
+tests="info sets sets-late heap-const heap-push heap-mixed heap-embedded heap-own heap-far"
 n=0
 while IFS= read -r lib; do
     n=$((n + 1))

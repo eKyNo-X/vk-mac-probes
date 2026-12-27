@@ -32,9 +32,21 @@ Without a driver, only the processor and Metal tests run. To test a driver, put 
 |---|---|---|
 | MoltenVK 1.4.2 | github.com/KhronosGroup/MoltenVK, release v1.4.2 | `MoltenVK-macos.tar` |
 | MetalVulkan 14.0 | github.com/metalsharp/MetalVulkan, release v14.0 | `moltenvk-v14.0-universal.tar.zst` |
-| KosmicKrisp | Mesa's driver; the Vulkan SDK for macOS (vulkan.lunarg.com) may ship it | not checked yet: copy its `.dylib` into `drivers` |
+| KosmicKrisp | ships in the Vulkan SDK for macOS (vulkan.lunarg.com); needs macOS 26 | `libvulkan_kosmickrisp.dylib`: found by itself if the SDK is in `~/VulkanSDK`, else copy it into `drivers` |
 
 Any file named `libMoltenVK*.dylib` or `libvulkan_*.dylib` in `drivers` is tested. The script also looks in the usual places of the Vulkan SDK and Homebrew. The report lists the SHA-256 of every archive and library it used.
+
+To check a download before you use it, compare its SHA-256 with the one GitHub shows on the release page:
+
+```sh
+shasum -a 256 drivers/moltenvk-v14.0-universal.tar.zst
+shasum -a 256 drivers/MoltenVK-macos.tar
+```
+
+| File | SHA-256 |
+|---|---|
+| `moltenvk-v14.0-universal.tar.zst` | `2570599697f27a05b9d0d93dcef9a0e4fc8b822b3ea925d636b3b35eb249742a` |
+| `MoltenVK-macos.tar` (v1.4.2) | `f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e` |
 
 Two things can go wrong here:
 
@@ -51,7 +63,7 @@ Two things can go wrong here:
 | `cpu protect` | cost and grain of `mprotect` |
 | `mac gs`, `mac mem` | moving the `gs` base and back; two addresses for the same pages; placing views of a memory object |
 | `metal ...` | a Metal buffer laid over the program's own pages, with no copy, from an x86-64 and from an arm64 process |
-| `vulkan ...` | extensions, features and limits of each driver; then 1027 descriptors used by one compute pass and one draw, through descriptor sets (control, also with update-after-bind) and through descriptor heaps (typed tables, one mixed table, a million-slot heap), each result compared with values computed on the CPU |
+| `vulkan ...` | extensions, features and limits of each driver; then 1027 descriptors used by one compute pass and one draw, through descriptor sets (control, also with update-after-bind) and through descriptor heaps (typed tables, one mixed table, a sampler embedded in the pipeline, a null descriptor, small per-pass sets picked by a pushed index, a million-slot heap), each result compared with values computed on the CPU |
 
 Each test runs in its own process and is stopped after a time limit, so a hang shows up as `HANG` in the report and the rest still runs.
 

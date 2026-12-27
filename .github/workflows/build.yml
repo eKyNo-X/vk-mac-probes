@@ -1,0 +1,28 @@
+# Builds every probe on a Mac and on Linux and keeps the report.
+# The hosted Macs have a virtual graphics card: what this run says about
+# Metal and Vulkan is not a verdict, only the build and the processor tests are.
+name: build
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./run.sh -y
+      - run: cat out/report.txt
+      - run: "! grep -q BUILD-ERROR out/report.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-mac
+          path: out/report.txt
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - run: VKPROBE_REQUIRE_CPU=1 VKPROBE_DRIVERS=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so ./run.sh -y
+      - run: cat out/report.txt
+      - run: "! grep -q BUILD-ERROR out/report.txt"

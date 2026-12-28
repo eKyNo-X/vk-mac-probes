@@ -408,7 +408,7 @@ static void group_signal(void) {
 
 static struct {
     volatile int count, sig, code, mcsize, carry_set, on_own, own_known, local_on_own;
-    volatile uint64_t addr, trap, err, rip, uc, mc, local, flags_before;
+    volatile uint64_t addr, trap, err, rip, uc, mc, local, flags_before, stack_low, stack_high;
 } told;
 static uint8_t *own_stack;                 /* where the handler sends the stack pointer */
 static void (*volatile go_to)(void);       /* where it sends the instruction pointer */
@@ -435,6 +435,8 @@ static void saved_handler(int sig, siginfo_t *si, void *ctx) {
     told.trap = uc->uc_mcontext->__es.__trapno; told.err = uc->uc_mcontext->__es.__err;
     told.rip = uc->uc_mcontext->__ss.__rip; told.mcsize = (int)uc->uc_mcsize;
     told.uc = (uint64_t)(uintptr_t)uc; told.mc = (uint64_t)(uintptr_t)uc->uc_mcontext; told.local = (uint64_t)(uintptr_t)&local;
+    told.stack_high = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    told.stack_low = told.stack_high - pthread_get_stacksize_np(pthread_self());
     if (signal_stack.ss_size) {
         stack_t now;
         memset(&now, 0, sizeof now);
@@ -454,16 +456,18 @@ void saved_landed(uint64_t argument, uint64_t flags) {
     int local = 0;
     int stack_ok = (uintptr_t)&local - (uintptr_t)own_stack < OWN_STACK;
     int ok = argument == ARGUMENT && stack_ok && (int)(flags & 1) == told.carry_set;
-    uint64_t low = told.mc < told.uc ? told.mc : told.uc;
+/* Where an address lies: the thread's own stack, the signal stack, or neither. */
+#define PLACE(a) ((a) >= told.stack_low && (a) < told.stack_high ? "the thread's stack" : \
+    signal_stack.ss_size && (a) - (uint64_t)(uintptr_t)signal_stack.ss_sp < signal_stack.ss_size ? "the signal stack" : "NEITHER stack")
     printf("%s %s: the handler was told signal %d, code %d, trap %llu, error code 0x%llx", ok ? "OK" : "WRONG", what,
         told.sig, told.code, (unsigned long long)told.trap, (unsigned long long)told.err);
     if (fault_at) printf(", %s", told.addr == fault_at ? "the address that faulted" : "ANOTHER address than the one that faulted");
     if (fault_at && told.rip == fault_at) printf(" (it is the instruction's own)");
     if (what[0] == 'i' || what[0] == 'u') /* int3, undefined instruction */
         printf(", instruction pointer %lld byte(s) after the instruction's start", (long long)(told.rip - (uint64_t)(uintptr_t)(what[0] == 'i' ? saved_int3 : saved_ud2)));
-    printf(" (an Intel Mac: %s). Saved state: %d bytes, %lld bytes %s the context; the handler's own frame %lld bytes below the lower of the two.",
+    printf(" (an Intel Mac: %s). Saved state: %d bytes, %lld bytes %s the context. The context lies in %s, the saved state in %s, the handler runs in %s.",
         intel, told.mcsize, (long long)(told.mc < told.uc ? told.uc - told.mc : told.mc - told.uc), told.mc < told.uc ? "below" : "above",
-        (long long)(low - told.local));
+        PLACE(told.uc), PLACE(told.mc), PLACE(told.local));
     if (signal_stack.ss_size)
         printf(" Signal stack: the system %s it when asked from the handler, says the thread %s on it, and the handler's frame %s in it.",
             told.own_known ? "names" : "DOES NOT name", told.on_own ? "is" : "IS NOT", told.local_on_own ? "is" : "IS NOT");
@@ -559,7 +563,7 @@ static void saved_ymm_handler(int sig, siginfo_t *si, void *ctx) {
     saved_handler(sig, si, ctx);
 }
 static void saved_ymm(void) {
-    if (!__builtin_cpu_supports("avx")) { printf("SKIP no 256-bit registers here"); return; }
+    /* Not asked of cpuid: a translator may run these instructions without saying so. */
     static uint8_t pattern[32];
     for (int i = 0; i < 32; i++) pattern[i] = (uint8_t)(0x40 + i);
     uint8_t *page = mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -576,17 +580,33 @@ static void saved_ymm(void) {
 }
 /* What a runtime runs to put a thread's whole state back: the processor's
  * own save and restore of it. A crash here is an instruction the translator lacks. */
+static sigjmp_buf state_escape;
+static void state_jump(int sig, siginfo_t *si, void *ctx) { (void)si; (void)ctx; siglongjmp(state_escape, sig); }
 static void saved_xsave(void) {
-    if (!__builtin_cpu_supports("avx")) { printf("SKIP no 256-bit registers here"); return; }
-    uint32_t low = 0, high = 0;
-    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+    /* Each instruction by itself, whatever cpuid says: an illegal one is said, and the next tried. */
+    on_signal(SIGILL, state_jump);
+    on_signal(SIGSEGV, state_jump);
+    on_signal(SIGBUS, state_jump);
     uint8_t *image = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    __asm__ volatile("xsave64 (%0)" : : "r"(image), "a"(7u), "d"(0u) : "memory");
+    volatile uint32_t low = 0, high = 0;
+    volatile int ran = 0, all = 0;
+    printf("INFO cpuid says avx %d;", __builtin_cpu_supports("avx") ? 1 : 0);
+#define STEP(name, ...) do { \
+        all++; \
+        int sig = sigsetjmp(state_escape, 1); \
+        if (sig == 0) { __VA_ARGS__; ran++; printf(" %s ran;", name); } \
+        else printf(" %s: signal %d;", name, sig); \
+    } while (0)
+    STEP("xgetbv", { uint32_t a = 0, d = 0; __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0)); low = a; high = d; });
+    STEP("fxsave64", __asm__ volatile("fxsave64 (%0)" : : "r"(image) : "memory"));
+    STEP("fxrstor64", __asm__ volatile("fxrstor64 (%0)" : : "r"(image) : "memory"));
+    STEP("xsave64", __asm__ volatile("xsave64 (%0)" : : "r"(image + 4096), "a"(7u), "d"(0u) : "memory"));
+    STEP("xrstor64", __asm__ volatile("xrstor64 (%0)" : : "r"(image + 4096), "a"(7u), "d"(0u) : "memory"));
+#undef STEP
     uint64_t header;
-    memcpy(&header, image + 512, 8);
-    __asm__ volatile("xrstor64 (%0)" : : "r"(image), "a"(7u), "d"(0u) : "memory");
-    printf("%s xgetbv, xsave64 and xrstor64 ran: enabled state 0x%llx, the saved image says 0x%llx is in it",
-        (low & 6) == 6 ? "OK" : "WRONG", (unsigned long long)(((uint64_t)high << 32) | low), (unsigned long long)header);
+    memcpy(&header, image + 4096 + 512, 8);
+    printf(" %d of %d ran; enabled state 0x%llx, the saved image says 0x%llx is in it", (int)ran, (int)all,
+        (unsigned long long)(((uint64_t)high << 32) | low), (unsigned long long)header);
 }
 
 static void group_saved(void) {

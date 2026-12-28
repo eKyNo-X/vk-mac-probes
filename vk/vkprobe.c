@@ -11,6 +11,8 @@
  *   vkprobe <library> heap-embedded  as heap-push, the sampler given with the pipeline, one null descriptor
  *   vkprobe <library> heap-own    sixteen passes, each told by a pushed index which small set is its own
  *   vkprobe <library> bench-sets  times 8000 small draws, 1000 small passes and the build of one long program, with sets
+ *   vkprobe <library> bench-sets-late  the same with sets that may be written after they are bound: where the plain
+ *                                 limits are too small for the test (MoltenVK on some devices), these often are not
  *   vkprobe <library> bench-heap  the same with heaps
  *
  * <library> is a driver (libvulkan_lvp.so, libMoltenVK.dylib, ...) or a Vulkan
@@ -1210,7 +1212,7 @@ static void test_heap(enum heap_mode mode) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc != 3) {
-        fprintf(stderr, "usage: vkprobe <library> info|sets|sets-late|heap-const|heap-push|heap-far|heap-mixed|heap-embedded|heap-own|bench-sets|bench-heap\n");
+        fprintf(stderr, "usage: vkprobe <library> info|sets|sets-late|heap-const|heap-push|heap-far|heap-mixed|heap-embedded|heap-own|bench-sets|bench-sets-late|bench-heap\n");
         return 2;
     }
     test_name = argv[2];
@@ -1231,6 +1233,7 @@ int main(int argc, char **argv) {
     if (strcmp(test_name, "heap-embedded") == 0) { open_device(1); test_heap(HEAP_EMBEDDED); }
     if (strcmp(test_name, "heap-own") == 0) { open_device(1); test_heap(HEAP_OWN); }
     if (strcmp(test_name, "bench-sets") == 0) { benching = 1; open_device(0); test_sets(0); }
+    if (strcmp(test_name, "bench-sets-late") == 0) { benching = 1; open_device(0); test_sets(1); }
     if (strcmp(test_name, "bench-heap") == 0) { benching = 1; open_device(1); test_heap(HEAP_BENCH); }
     fprintf(stderr, "unknown test %s\n", test_name);
     return 2;

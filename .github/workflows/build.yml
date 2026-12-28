@@ -2,7 +2,7 @@
 # The hosted Macs have a virtual graphics card: what this run says about
 # Metal and Vulkan is not a verdict, only the build and the processor tests are.
 name: build
-on: [push, workflow_dispatch]
+on: workflow_dispatch
 permissions:
   contents: read
 jobs:
@@ -13,16 +13,38 @@ jobs:
       matrix:
         image: [macos-15-intel, macos-15, macos-26]
     runs-on: ${{ matrix.image }}
+    # The whole run takes about a minute; a machine that hangs is let go.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      # A Vulkan driver to test: MoltenVK 1.4.2 as Khronos publishes it, kept between runs,
+      # and used only if its SHA-256 is the one the release page shows. Without it the
+      # Vulkan tests are skipped and the rest runs.
+      - uses: actions/cache@v4
+        id: moltenvk
+        with:
+          path: drivers/MoltenVK-macos.tar
+          key: moltenvk-1.4.2-f95765a6229c
+      - if: steps.moltenvk.outputs.cache-hit != 'true'
+        run: curl -fsSL -o drivers/MoltenVK-macos.tar https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar || rm -f drivers/MoltenVK-macos.tar
+      - run: |
+          if [ -f drivers/MoltenVK-macos.tar ]; then
+            echo "f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e  drivers/MoltenVK-macos.tar" | shasum -a 256 -c - || { echo "MoltenVK: the SHA-256 differs, the file is not used"; rm -f drivers/MoltenVK-macos.tar; }
+          else
+            echo "MoltenVK: not downloaded, the Vulkan tests will be skipped"
+          fi
       - run: ./run.sh -y
-      - run: cat out/report.txt
+        timeout-minutes: 6
+      - run: cat out/progress.txt; cat out/report.txt
+        if: always()
       - run: "! grep -q BUILD-ERROR out/report.txt"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: report-${{ matrix.image }}
-          path: out/report.txt
+          path: |
+            out/report.txt
+            out/progress.txt
   linux:
     runs-on: ubuntu-latest
     steps:

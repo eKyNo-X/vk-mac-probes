@@ -3,6 +3,14 @@
 #
 #   ./run.sh          asks before starting
 #   ./run.sh -y       does not ask
+#   ./run.sh --risky  also runs the Metal tests that lay a buffer over the
+#                     program's own memory. One of them froze a hosted Mac for
+#                     good. Only if we asked you to, with nothing else open:
+#                     your Mac may have to be restarted.
+#   ./run.sh --risky-only   builds, then runs those tests alone
+#
+# While it runs, out/progress.txt gets one line as each test starts, written
+# to disk at once: if the machine freezes, its last line names the test.
 #
 # No sudo, no network, nothing installed. It writes only inside ./out.
 # Vulkan drivers to try go in ./drivers (see README.md), or in VKPROBE_DRIVERS
@@ -17,7 +25,25 @@ report="$out/report.txt"
 system=$(uname -s)
 machine=$(uname -m)
 
-if [ "${1:-}" != "-y" ]; then
+ask=1; risky=0; only_risky=0
+for option in "$@"; do
+    case "$option" in
+        -y) ask=0 ;;
+        --risky) risky=1 ;;
+        --risky-only) risky=1; only_risky=1 ;;
+        *) echo "usage: ./run.sh [-y] [--risky | --risky-only]"; exit 2 ;;
+    esac
+done
+
+if [ "$risky" = 1 ] && [ "$ask" = 1 ]; then
+    cat <<'EOF'
+You asked for the risky tests too. One of them froze a hosted Mac: the
+whole machine, for good, until it was restarted. Yours may have to be
+restarted too. Close everything and save your work before you go on.
+
+EOF
+fi
+if [ "$ask" = 1 ]; then
     cat <<'EOF'
 This builds a few small test programs and runs them one after another.
 It needs no password and no network, and writes only in the "out" folder.
@@ -34,9 +60,14 @@ fi
 rm -rf "$out"
 mkdir -p "$bin" "$out/drivers"
 : > "$raw"
+progress_file="$out/progress.txt"
+: > "$progress_file"
 
 say() { printf '%s\n' "$*" >> "$raw"; }
-section() { say ""; say "== $*"; printf '%s\n' "-> $*"; }
+# One line as each part starts, and everything written so far put on disk: after a
+# freeze, the last line of out/progress.txt is the part that was running.
+progress() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >> "$progress_file"; sync 2>/dev/null || true; }
+section() { say ""; say "== $*"; printf '%s\n' "-> $*"; progress "$*"; }
 sha256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1; else sha256sum "$1" | cut -d' ' -f1; fi; }
 
 if ! command -v cc >/dev/null 2>&1; then
@@ -118,12 +149,37 @@ run() {
     fi
 }
 
+# ---- the tests that are not run unless asked (--risky, --risky-only) ----
+# Every test that lays a Metal buffer over our own pages. One of them, three such
+# buffers in a row over fresh pages in an arm64 process, froze a hosted Mac for good,
+# twice out of two (macOS 26.7, a virtual graphics card); whether a real card does the
+# same is not known, so none of the family runs unless asked. One process each; the
+# newer ones say their steps (lines "STEP"), so that the report names where it stopped.
+risky_tests() {
+    [ "$system" = Darwin ] || { section "risky tests"; say "SKIP only on a Mac"; return; }
+    # RISKY_TESTS names the ones to run (all three unless set; "none": only the build).
+    wanted=${RISKY_TESTS:-nocopy nocopy-4k alias reserve nocopy-touched nocopy-touched-4k nocopy-repeat}
+    [ "$wanted" = none ] && { section "risky tests"; say "none run (RISKY_TESTS=none)"; return; }
+    for a in x86_64 arm64; do
+        for t in $wanted; do
+            run 30 "risky: metal $t ($a)" "$bin/metalprobe-$a" "$t"
+        done
+    done
+}
+
+ordinary_tests() {
 # ---- processor and memory ----
 run 30 "cpu id" "$bin/cpuprobe" id
+# Apple's translator runs AVX without saying so in cpuid, unless asked: what a
+# program reads of the processor with the variable set (it changes nothing elsewhere).
+run_with="ROSETTA_ADVERTISE_AVX=1"
+run 30 "cpu id (ROSETTA_ADVERTISE_AVX=1)" "$bin/cpuprobe" id
+run_with=""
 run 60 "cpu avx" "$bin/cpuprobe" avx
 run 240 "cpu amd" "$bin/cpuprobe" amd
 run 120 "cpu protect" "$bin/cpuprobe" protect
 run 300 "cpu fault" "$bin/cpuprobe" fault
+run 60 "cpu code" "$bin/cpuprobe" code
 run 120 "mac mem" "$bin/macprobe" mem
 run 180 "mac gs" "$bin/macprobe" gs
 run 120 "sys wait" "$bin/macsys" wait
@@ -134,14 +190,19 @@ run 60 "sys address" "$bin/macsys" address
 [ "$system" = Darwin ] && run 60 "sys address (linked high)" "$bin/macsys-high" address
 run 120 "sys signal" "$bin/macsys" signal
 run 120 "sys saved" "$bin/macsys" saved
+run_with="ROSETTA_ADVERTISE_AVX=1"
+run 120 "sys saved (ROSETTA_ADVERTISE_AVX=1)" "$bin/macsys" saved
+run_with="BENCH_AVX=1"
 for a in $archs; do
-    run 120 "cpu bench ($a)" "$bin/cpubench-$a"
+    run 180 "cpu bench ($a)" "$bin/cpubench-$a"
 done
+run_with=""
 
 # ---- Metal, in both kinds of process ----
 if [ "$system" = Darwin ]; then
     for a in x86_64 arm64; do
-        for t in info nocopy nocopy-4k alias reserve bench long; do
+        # (no buffer laid over our own pages here: that whole family is in the risky tests)
+        for t in info shared bench long; do
             run 30 "metal $t ($a)" "$bin/metalprobe-$a" "$t"
         done
     done
@@ -189,7 +250,7 @@ while IFS= read -r lib; do
     if command -v lipo >/dev/null 2>&1; then say "driver_$n architectures: $(lipo -archs "$lib" 2>&1)"; fi
 done < "$list"
 
-tests="info sets sets-late heap-const heap-push heap-mixed heap-embedded heap-own heap-far bench-sets bench-heap"
+tests="info sets sets-late heap-const heap-push heap-mixed heap-embedded heap-own heap-far bench-sets bench-sets-late bench-heap"
 n=0
 while IFS= read -r lib; do
     n=$((n + 1))
@@ -215,7 +276,11 @@ while IFS= read -r lib; do
 done < "$list"
 rm -f "$list"
 
+}
+
 # ---- the one file to send: no home folder, no user name in paths ----
+finish() {
+progress "all done"
 if sed -e "s|$here|.|g" -e "s|${HOME:-/nonexistent-home}|~|g" -e 's|/Users/[^/ ]*|/Users/user|g' -e 's|/home/[^/ ]*|/home/user|g' "$raw" > "$report" && [ -s "$report" ]; then
     rm -f "$raw"
 else
@@ -233,3 +298,12 @@ if [ ${#me} -ge 3 ] && grep -q -w -F "$me" "$report"; then
     grep -n -w -F "$me" "$report" | cut -c1-120 | head -10
 fi
 grep -E 'RESULT|HANG|CRASH|BUILD-ERROR' "$report" | sed 's/^/  /' | head -60
+}
+
+if [ "$only_risky" = 1 ]; then
+    risky_tests
+else
+    ordinary_tests
+    [ "$risky" = 1 ] && risky_tests
+fi
+finish

@@ -8,6 +8,9 @@
  *   fault    stores that hit a write-protected page: plain, AVX, masked,
  *            half-float, string. Can the handler unprotect and resume
  *   protect  what protecting memory costs, and at which grain
+ *   code     instructions rewritten after they ran: in place, after a change of
+ *            protection, and from the handler of the fault they made. A runtime
+ *            that patches foreign code while it runs needs all three
  *
  * Usage: cpuprobe [group...]   (no argument: every group)
  * One line per case: "CASE group.name: OK|WRONG|INFO|SKIP details", or
@@ -293,7 +296,22 @@ static void amd_extrq_imm(void) { static const uint8_t c[] = { 0x66, 0x0f, 0x78,
 static void amd_insertq_reg(void) { static const uint8_t c[] = { 0xf2, 0x0f, 0x79, 0xc1 }; xmm_case(c, sizeof c, zero, insert_ab, 0xab00, run_insertq_reg); }
 static void amd_insertq_imm(void) { static const uint8_t c[] = { 0xf2, 0x0f, 0x78, 0xc1, 0x08, 0x08 }; xmm_case(c, sizeof c, zero, insert_ab, 0xab00, run_insertq_imm); }
 
+/* What one instruction caught and done by the handler costs: a runtime that meets
+ * thousands of them a second must know. Skipped where the instruction runs natively. */
+static void amd_caught_cost(void) {
+    static const uint8_t code[] = { 0x0f, 0x01, 0xfd };
+    const int rounds = 2000;
+    uint32_t lo = 0, hi = 0;
+    expect_ill(code, sizeof code, EMU_RDPRU);
+    uint64_t t = now_ns();
+    for (int i = 0; i < rounds; i++) __asm__ volatile(".byte 0x0f, 0x01, 0xfd" : "=a"(lo), "=d"(hi) : "c"(1u));
+    t = now_ns() - t;
+    if (ill.hits == 0) printf("INFO the instruction runs natively here: %llu ns each, no handler", (unsigned long long)(t / rounds));
+    else printf("INFO %llu ns for one instruction caught, done by the handler and resumed (%d of %d caught)", (unsigned long long)(t / rounds), ill.hits, rounds);
+}
+
 static void group_amd(void) {
+    run_case("amd", "caught_cost", amd_caught_cost);
     run_case("amd", "clzero", amd_clzero);
     run_case("amd", "rdpru", amd_rdpru);
     run_case("amd", "monitorx", amd_monitorx);
@@ -321,8 +339,9 @@ static void guard_handler(int sig, siginfo_t *si, void *ctx) {
     mprotect(guard.page, PAGE, PROT_READ | PROT_WRITE);
 }
 
-/* Three pages filled with 0xaa; the third is made read-only. Returns its start. */
-static uint8_t *armed_boundary(void) {
+/* Three pages filled with 0xaa; the third is protected (read-only, or no access
+ * for the cases that read). Returns its start. */
+static uint8_t *armed_boundary_as(int protection) {
     uint8_t *raw = mmap(NULL, 5 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     uint8_t *base = (uint8_t *)(((uintptr_t)raw + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
     memset(base, 0xaa, 3 * PAGE);
@@ -330,7 +349,17 @@ static uint8_t *armed_boundary(void) {
     guard.hits = 0;
     on_signal(SIGSEGV, guard_handler);
     on_signal(SIGBUS, guard_handler);
-    mprotect(guard.page, PAGE, PROT_READ);
+    mprotect(guard.page, PAGE, protection);
+    return guard.page;
+}
+static uint8_t *armed_boundary(void) { return armed_boundary_as(PROT_READ); }
+/* The same with the protected part starting 4 KiB inside a 16 KiB page: on a
+ * system of 16 KiB pages, a boundary only the translator keeps. */
+static uint8_t *armed_boundary_4k(void) {
+    uint8_t *page = armed_boundary();
+    mprotect(page, PAGE, PROT_READ | PROT_WRITE);
+    guard.page = page - PAGE + 4096;
+    mprotect(guard.page, 4096, PROT_READ);
     return guard.page;
 }
 
@@ -378,6 +407,57 @@ NEWER static void fault_avx_straddle(void) {
     __asm__ volatile("vmovdqu (%0), %%ymm0\n vmovdqu %%ymm0, (%1)\n vzeroupper" : : "r"(lanes), "r"(dst) : "xmm0", "memory");
     fault_report(dst, (const uint8_t *)lanes, 32, 1);
 }
+NEWER static void fault_avx_inside(void) {
+    uint8_t *dst = armed_boundary() + 64;
+    __asm__ volatile("vmovdqu (%0), %%ymm0\n vmovdqu %%ymm0, (%1)\n vzeroupper" : : "r"(lanes), "r"(dst) : "xmm0", "memory");
+    fault_report(dst, (const uint8_t *)lanes, 32, 1);
+}
+NEWER static void fault_avx_aligned_inside(void) {
+    uint8_t *dst = armed_boundary() + 64;
+    __asm__ volatile("vmovdqu (%0), %%ymm0\n vmovdqa %%ymm0, (%1)\n vzeroupper" : : "r"(lanes), "r"(dst) : "xmm0", "memory");
+    fault_report(dst, (const uint8_t *)lanes, 32, 1);
+}
+NEWER static void fault_avx_straddle_4k(void) {
+    uint8_t *dst = armed_boundary_4k() - 16;
+    __asm__ volatile("vmovdqu (%0), %%ymm0\n vmovdqu %%ymm0, (%1)\n vzeroupper" : : "r"(lanes), "r"(dst) : "xmm0", "memory");
+    fault_report(dst, (const uint8_t *)lanes, 32, 1);
+}
+static void fault_sse_straddle(void) {
+    uint8_t *dst = armed_boundary() - 8;
+    __asm__ volatile("movdqu (%0), %%xmm0\n movdqu %%xmm0, (%1)" : : "r"(lanes), "r"(dst) : "xmm0", "memory");
+    fault_report(dst, (const uint8_t *)lanes, 16, 1);
+}
+static void fault_sse_inside(void) {
+    uint8_t *dst = armed_boundary() + 64;
+    __asm__ volatile("movdqu (%0), %%xmm0\n movdqu %%xmm0, (%1)" : : "r"(lanes), "r"(dst) : "xmm0", "memory");
+    fault_report(dst, (const uint8_t *)lanes, 16, 1);
+}
+/* A read that meets a page with no access: the handler opens it, the read runs again. */
+NEWER static void fault_avx_load_straddle(void) {
+    uint8_t *src = armed_boundary_as(PROT_NONE) - 16, got[32];
+    __asm__ volatile("vmovdqu (%0), %%ymm0\n vmovdqu %%ymm0, (%1)\n vzeroupper" : : "r"(src), "r"(got) : "xmm0", "memory");
+    int ok = guard.hits > 0;
+    for (int i = 0; i < 32; i++) ok &= got[i] == 0xaa;
+    printf("%s %d fault(s), first at byte %ld of the protected page, resumed, data %s", ok ? "OK" : "WRONG", guard.hits, guard.first_offset, ok ? "right" : "wrong");
+}
+static void fault_rep_stosb_straddle(void) {
+    uint8_t want[128], *dst = armed_boundary() - 64;
+    memset(want, 0x5c, sizeof want);
+    void *d = dst;
+    size_t n = sizeof want;
+    __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(0x5c) : "memory");
+    fault_report(dst, want, sizeof want, 1);
+}
+/* The C library's own copy, as a program that knows nothing of all this writes. */
+static void fault_memcpy_straddle(void) {
+    static uint8_t src[4096];
+    for (int i = 0; i < 4096; i++) src[i] = (uint8_t)(i * 7 + 1);
+    uint8_t *dst = armed_boundary() - 2048;
+    void *(*volatile copy)(void *, const void *, size_t) = memcpy;
+    copy(dst, src, sizeof src);
+    fault_report(dst, src, sizeof src, 1);
+}
+
 static void fault_scalar_lanes_straddle(void) {
     uint8_t *dst = armed_boundary() - 16;
     for (int i = 0; i < 8; i++) *(volatile uint32_t *)(dst + i * 4) = lanes[i];
@@ -414,6 +494,14 @@ static void group_fault(void) {
     run_case("fault", "scalar_inside", fault_scalar_inside);
     run_case("fault", "scalar_lanes_straddle", fault_scalar_lanes_straddle);
     run_case("fault", "avx_store_straddle", fault_avx_straddle);
+    run_case("fault", "avx_store_inside", fault_avx_inside);
+    run_case("fault", "avx_aligned_store_inside", fault_avx_aligned_inside);
+    run_case("fault", "avx_store_straddle_4k_boundary", fault_avx_straddle_4k);
+    run_case("fault", "avx_load_straddle", fault_avx_load_straddle);
+    run_case("fault", "sse_store_straddle", fault_sse_straddle);
+    run_case("fault", "sse_store_inside", fault_sse_inside);
+    run_case("fault", "rep_stosb_straddle", fault_rep_stosb_straddle);
+    run_case("fault", "memcpy_straddle", fault_memcpy_straddle);
     run_case("fault", "rep_movsb_straddle", fault_rep_movsb_straddle);
     run_case("fault", "half_float_inside", fault_half_inside);
     run_case("fault", "half_float_straddle", fault_half_straddle);
@@ -498,10 +586,78 @@ static void group_protect(void) {
     run_case("protect", "fault_round_trip", protect_fault_round_trip);
 }
 
+/* ---- code: instructions rewritten after they ran ---- */
+
+/* A page that may be written and run, holding `mov eax, value; ret`. */
+static uint8_t *code_page(int protection) {
+    uint8_t *page = mmap(NULL, PAGE, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) { printf("SKIP no page with this protection (errno %d)", errno); fflush(stdout); _exit(0); }
+    return page;
+}
+static const uint8_t returns_one[6] = { 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3 };
+static int call_it(const uint8_t *code) {
+    int (*volatile fn)(void) = (int (*)(void))(uintptr_t)code;
+    return fn();
+}
+static void code_rewrite_in_place(void) {
+    uint8_t *page = code_page(PROT_READ | PROT_WRITE | PROT_EXEC);
+    memcpy(page, returns_one, sizeof returns_one);
+    int first = call_it(page), again = call_it(page);
+    page[1] = 2;
+    int second = call_it(page);
+    page[1] = 3;
+    int third = call_it(page);
+    printf("%s a function in a page both writable and runnable: returned %d, %d; after its value was rewritten to 2, %d; to 3, %d",
+        first == 1 && again == 1 && second == 2 && third == 3 ? "OK" : "WRONG", first, again, second, third);
+}
+static void code_rewrite_after_protect(void) {
+    uint8_t *page = code_page(PROT_READ | PROT_WRITE);
+    memcpy(page, returns_one, sizeof returns_one);
+    int made = mprotect(page, PAGE, PROT_READ | PROT_EXEC);
+    int first = call_it(page);
+    int opened = mprotect(page, PAGE, PROT_READ | PROT_WRITE);
+    page[1] = 2;
+    int closed = mprotect(page, PAGE, PROT_READ | PROT_EXEC);
+    int second = call_it(page);
+    printf("%s a function written, then made runnable (mprotect %d): returned %d; made writable (%d), rewritten to 2, made runnable again (%d): returned %d",
+        made == 0 && first == 1 && opened == 0 && closed == 0 && second == 2 ? "OK" : "WRONG", made, first, opened, closed, second);
+}
+/* `ud2; mov eax, 5; ret`: the handler of the fault turns the ud2 into a two-byte
+ * nop and returns to the same place, as a runtime does that patches an
+ * instruction where it faults. */
+static struct { uint8_t *at; volatile int hits; } patch;
+static void patch_handler(int sig, siginfo_t *si, void *ctx) {
+    (void)sig; (void)si; (void)ctx;
+    if (patch.hits++ > 8) {
+        static const char msg[] = "WRONG the instruction faults again and again after it was rewritten\n";
+        if (write(1, msg, sizeof msg - 1)) {}
+        _exit(0);
+    }
+    patch.at[0] = 0x66; patch.at[1] = 0x90;
+}
+static void code_rewrite_at_fault(void) {
+    static const uint8_t code[8] = { 0x0f, 0x0b, 0xb8, 0x05, 0x00, 0x00, 0x00, 0xc3 };
+    uint8_t *page = code_page(PROT_READ | PROT_WRITE | PROT_EXEC);
+    memcpy(page + 64, code, sizeof code);
+    patch.at = page + 64;
+    on_signal(SIGILL, patch_handler);
+    int first = call_it(page + 64);
+    int hits_first = patch.hits;
+    int second = call_it(page + 64);
+    printf("%s an instruction rewritten by the handler of its own fault: returned %d after %d fault(s); called again: %d, %d fault(s) in all",
+        first == 5 && hits_first == 1 && second == 5 && patch.hits == 1 ? "OK" : "WRONG", first, hits_first, second, patch.hits);
+}
+
+static void group_code(void) {
+    run_case("code", "rewrite_in_place", code_rewrite_in_place);
+    run_case("code", "rewrite_after_protect", code_rewrite_after_protect);
+    run_case("code", "rewrite_at_fault", code_rewrite_at_fault);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     static const struct { const char *name; void (*run)(void); } groups[] = {
-        { "id", group_id }, { "avx", group_avx }, { "amd", group_amd }, { "fault", group_fault }, { "protect", group_protect } };
+        { "id", group_id }, { "avx", group_avx }, { "amd", group_amd }, { "fault", group_fault }, { "protect", group_protect }, { "code", group_code } };
     for (size_t g = 0; g < sizeof groups / sizeof groups[0]; g++) {
         int wanted = argc < 2;
         for (int i = 1; i < argc; i++) wanted |= strcmp(argv[i], groups[g].name) == 0;

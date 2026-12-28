@@ -3,6 +3,11 @@
  * Rosetta 2) and for arm64.
  *
  *   metalprobe info       the device and its limits
+ *   metalprobe shared     the control: a buffer the device makes itself, shared
+ *                         with the processor, through the same pass
+ *   metalprobe nocopy-repeat, nocopy-touched, nocopy-touched-4k
+ *                         more of the same; not run unless asked: the run that
+ *                         first had them froze a hosted Mac (run.sh --risky)
  *   metalprobe nocopy     a buffer laid over our own pages: the processor
  *                         writes, a compute pass adds one, the processor reads
  *   metalprobe nocopy-4k  the same from an address that is a multiple of
@@ -95,10 +100,22 @@ static uint32_t *own_pages(size_t bytes) {
     return (uint32_t *)(((uintptr_t)raw + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
 }
 
+/* For the cases that are not run unless asked (below): each step said, and on
+ * disk, before it is taken. */
+static int saying_steps;
+static void step(const char *name, const char *what) {
+    if (!saying_steps) return;
+    printf("STEP metal.%s: %s\n", name, what);
+    fflush(stdout);
+    fsync(fileno(stdout));
+}
+
 /* Lays a buffer over `words` (seen by the processor at `check`, the same
  * pages), then: processor writes, pass adds one, processor reads, twice. */
 static void round_trip(const char *name, id<MTLDevice> device, uint32_t *words, uint32_t *check, size_t bytes) {
+    step(name, "laying the buffer over the pages");
     id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:words length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+    step(name, "the buffer is made");
     if (buffer == nil) {
         printf("CASE metal.%s: INFO the device refused the buffer (address %% 16384 = %lu, length %zu) (%s)\n", name,
             (unsigned long)((uintptr_t)words % PAGE), bytes, arch());
@@ -106,17 +123,51 @@ static void round_trip(const char *name, id<MTLDevice> device, uint32_t *words, 
     }
     int same_address = buffer.contents == (void *)words;
     int right = 1;
-    for (int round = 0; round < 2 && right; round++) {
+    /* After a pass, a word is one more than we wrote (the pass saw our write and we
+     * see its own), or as we wrote it (we do not see what the pass wrote, or it
+     * wrote nothing), or something else (the pass worked from older contents). */
+    uint32_t plus_one[2] = { 0, 0 }, unchanged[2] = { 0, 0 }, other[2] = { 0, 0 };
+    char pieces[WORDS / 1024 + 1]; /* one mark for each 4 KiB of the buffer, first pass */
+    memset(pieces, 0, sizeof pieces);
+    for (int round = 0; round < 2; round++) {
+        step(name, round == 0 ? "the processor writes, first pass" : "the processor writes, second pass");
         for (uint32_t i = 0; i < WORDS; i++) check[i] = i * (round + 3);
+        step(name, "the pass runs");
         NSString *failed = add_one(device, buffer);
+        step(name, "the pass is done, the processor reads");
         if (failed != nil) {
             printf("CASE metal.%s: WRONG %s (%s)\n", name, failed.UTF8String, arch());
             return;
         }
-        for (uint32_t i = 0; i < WORDS; i++) right &= check[i] == i * (round + 3) + 1;
+        for (uint32_t i = 0; i < WORDS; i++) {
+            if (round == 0 && i % 1024 == 0) pieces[i / 1024] = check[i] == i * 3 + 1 ? '1' : '0';
+            if (check[i] == i * (round + 3) + 1) plus_one[round]++;
+            else if (check[i] == i * (round + 3)) unchanged[round]++;
+            else other[round]++;
+        }
+        right &= plus_one[round] == WORDS;
     }
-    printf("CASE metal.%s: %s buffer accepted, contents %s our address, the pass %s our pages with no copy (%s)\n", name,
+    printf("CASE metal.%s: %s buffer accepted, contents %s our address, the pass %s our pages with no copy (%s)", name,
         right ? "OK" : "WRONG", same_address ? "is" : "is not", right ? "read and wrote" : "did not read or write", arch());
+    if (!right) printf("; of %u words, first pass: %u one more, %u as written, %u other; second pass: %u, %u, %u; by 4 KiB piece (1 shared): %s; address %% 16384 = %lu",
+        (unsigned)WORDS, plus_one[0], unchanged[0], other[0], plus_one[1], unchanged[1], other[1], pieces, (unsigned long)((uintptr_t)words % PAGE));
+    printf("\n");
+}
+
+/* The control of the cases above: a buffer the device makes itself, shared with the
+ * processor. If this one fails too, the fault is not in laying a buffer over our pages. */
+static void case_shared(void) {
+    id<MTLDevice> device = open_device("shared");
+    id<MTLBuffer> buffer = [device newBufferWithLength:WORDS * 4 options:MTLResourceStorageModeShared];
+    if (buffer == nil) { printf("CASE metal.shared: INFO the device refused the buffer (%s)\n", arch()); return; }
+    uint32_t *words = buffer.contents;
+    uint32_t right = 0;
+    for (uint32_t i = 0; i < WORDS; i++) words[i] = i * 5;
+    NSString *failed = add_one(device, buffer);
+    if (failed != nil) { printf("CASE metal.shared: WRONG %s (%s)\n", failed.UTF8String, arch()); return; }
+    for (uint32_t i = 0; i < WORDS; i++) right += words[i] == i * 5 + 1;
+    printf("CASE metal.shared: %s a buffer of the device's own, shared: %u of %u words one more after the pass (%s)\n",
+        right == WORDS ? "OK" : "WRONG", right, (unsigned)WORDS, arch());
 }
 
 static void case_info(void) {
@@ -143,6 +194,40 @@ static void case_nocopy(void) {
     uint32_t *words = own_pages(WORDS * 4);
     if (words == NULL) { printf("CASE metal.nocopy: SKIP no memory\n"); return; }
     round_trip("nocopy", device, words, words, WORDS * 4);
+}
+
+/* ---- the cases below are not run unless asked (run.sh --risky) ----
+ * The run that first had them froze a hosted Mac for good: the whole machine,
+ * not this program. Which of them did it is not known. Each says every step
+ * it is about to take and has the line on disk before taking it, so that the
+ * report of a frozen machine names the step. */
+
+/* The plain case again, three times, each on pages of its own: on a hosted Mac
+ * one run shared every page and another a few only, from the same kind of address. */
+static void case_nocopy_repeat(void) {
+    saying_steps = 1;
+    id<MTLDevice> device = open_device("nocopy-repeat");
+    for (int i = 0; i < 3; i++) {
+        step("nocopy-repeat", i == 0 ? "first of three" : i == 1 ? "second of three" : "third of three");
+        uint32_t *words = own_pages(WORDS * 4);
+        if (words == NULL) { printf("CASE metal.nocopy-repeat: SKIP no memory\n"); return; }
+        round_trip("nocopy-repeat", device, words, words, WORDS * 4);
+    }
+}
+
+/* Over pages the processor has already written: memory a program has been using
+ * is what a runtime lays buffers over, not fresh pages. At an address that is a
+ * multiple of 16 KiB, or (`shifted`) 4 KiB past one. */
+static void case_nocopy_touched(int shifted) {
+    saying_steps = 1;
+    const char *name = shifted ? "nocopy-touched-4k" : "nocopy-touched";
+    id<MTLDevice> device = open_device(name);
+    uint32_t *words = own_pages(WORDS * 4 + 2 * PAGE);
+    if (words == NULL) { printf("CASE metal.%s: SKIP no memory\n", name); return; }
+    step(name, "writing the pages");
+    memset(words, 0x5a, WORDS * 4 + 2 * PAGE);
+    uint32_t *at = shifted ? (uint32_t *)((uint8_t *)words + 4096) : words;
+    round_trip(name, device, at, at, WORDS * 4);
 }
 
 static void case_nocopy_4k(void) {
@@ -367,13 +452,17 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         const char *which = argc > 1 ? argv[1] : "";
         if (strcmp(which, "info") == 0) case_info();
+        else if (strcmp(which, "shared") == 0) case_shared();
         else if (strcmp(which, "nocopy") == 0) case_nocopy();
+        else if (strcmp(which, "nocopy-repeat") == 0) case_nocopy_repeat();
+        else if (strcmp(which, "nocopy-touched") == 0) case_nocopy_touched(0);
+        else if (strcmp(which, "nocopy-touched-4k") == 0) case_nocopy_touched(1);
         else if (strcmp(which, "nocopy-4k") == 0) case_nocopy_4k();
         else if (strcmp(which, "alias") == 0) case_alias();
         else if (strcmp(which, "reserve") == 0) case_reserve();
         else if (strcmp(which, "bench") == 0) case_bench();
         else if (strcmp(which, "long") == 0) case_long();
-        else { fprintf(stderr, "usage: metalprobe info|nocopy|nocopy-4k|alias|reserve|bench|long\n"); return 2; }
+        else { fprintf(stderr, "usage: metalprobe info|shared|nocopy|nocopy-4k|alias|reserve|bench|long, or one of nocopy-repeat|nocopy-touched|nocopy-touched-4k (see run.sh --risky)\n"); return 2; }
     }
     return 0;
 }

@@ -32,6 +32,10 @@ static double now_ms(void) {
     return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
 }
 
+/* Read at the start of each loop: 0, but the compiler cannot know it, so it can
+ * neither work a loop out ahead of time nor move it out of the timing. */
+static volatile uint64_t unknown_zero;
+
 static uint64_t next(uint64_t *x) {
     *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17;
     return *x;
@@ -39,7 +43,7 @@ static uint64_t next(uint64_t *x) {
 
 /* Integer work that stays in registers. */
 static uint64_t loop_integers(void) {
-    uint64_t x = 88172645463325252ull, sum = 0;
+    uint64_t x = 88172645463325252ull ^ unknown_zero, sum = 0;
     for (uint32_t i = 0; i < 200000000u; i++) sum += next(&x) >> 3;
     return sum;
 }
@@ -61,9 +65,14 @@ static uint64_t loop_sort(void) {
 /* Memory: a walk no cache can follow, then plain copies. */
 static uint32_t *links;
 #define LINKS (16u << 20) /* 64 MiB of 4-byte links */
-static uint64_t loop_walk(void) {
-    uint32_t at = 0;
-    for (uint32_t i = 0; i < 8000000u; i++) at = links[at];
+/* The table through a pointer the compiler must read each time: it then cannot
+ * take the walk for something it may work out once (one compiler did, and the
+ * walk took no time). */
+static uint32_t *volatile links_seen;
+__attribute__((noinline)) static uint64_t loop_walk(void) {
+    const uint32_t *table = links_seen;
+    uint32_t at = (uint32_t)unknown_zero;
+    for (uint32_t i = 0; i < 8000000u; i++) at = table[at];
     return at;
 }
 static uint8_t *from, *to;
@@ -132,14 +141,19 @@ int main(void) {
     memset(from, 7, COPY); memset(to, 0, COPY);
     for (uint32_t i = 0; i < FLOATS; i++) { left[i] = (float)(i % 1000) * 0.001f; right[i] = (float)(i % 777) * 0.002f; }
 
+    links_seen = links;
     timed("integers", loop_integers);
     timed("sort", loop_sort);
     timed("memory_walk", loop_walk);
     timed("memory_copy", loop_copy);
     timed("floats", loop_floats);
 #if defined(__x86_64__)
-    if (has_avx2_fma()) timed("avx2_fma", loop_avx2);
-    else printf("bench cpu avx2_fma (%s): SKIP not offered\n", ARCH);
+    /* A translator may run these instructions without saying so in cpuid: then
+     * run them anyway, unless BENCH_AVX=0 (an illegal instruction ends the program
+     * here, after every other line). */
+    const char *asked = getenv("BENCH_AVX");
+    if (has_avx2_fma() || (asked && asked[0] == '1')) timed(has_avx2_fma() ? "avx2_fma" : "avx2_fma_not_announced", loop_avx2);
+    else printf("bench cpu avx2_fma (%s): SKIP not offered (BENCH_AVX=1 runs it anyway)\n", ARCH);
 #endif
     return 0;
 }

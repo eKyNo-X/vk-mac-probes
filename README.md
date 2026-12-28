@@ -3,7 +3,7 @@
 Small test programs for Apple Silicon Macs. They check two things:
 
 - what the Vulkan drivers for macOS really support, and whether descriptor heaps (`VK_EXT_descriptor_heap`) give correct results;
-- what an x86-64 program can rely on under Rosetta 2: AVX2, a few AMD-only instructions, page faults in the middle of a store, memory shared with the GPU.
+- what an x86-64 program can rely on under Rosetta 2: AVX2, a few AMD-only instructions, page faults in the middle of a store, and what Metal costs from a translated program.
 
 Everything builds on your Mac from the source in this folder. One script runs it all and writes one text file.
 
@@ -22,6 +22,10 @@ Everything builds on your Mac from the source in this folder. One script runs it
 
 It takes a few minutes, longer with several drivers. When it is done, open `out/report.txt`, read it, and send that one file back.
 
+While it runs, the script writes one line to `out/progress.txt` as each test starts. If your Mac freezes and you have to restart it, send that file instead: its last line names the test that was running.
+
+Do not run `./run.sh --risky` unless we ask you to. It adds the Metal tests that lay a buffer over the program's own memory. One of them froze a hosted Mac for good, twice, so none of them is in the normal run; with that option your Mac may have to be restarted.
+
 The report has your macOS version, chip, memory size, and the test results. It has no user name, no serial number and no file from your Mac. Paths are shortened (`~` instead of your home folder).
 
 ## Vulkan drivers (optional, but this is the useful part)
@@ -31,7 +35,6 @@ Without a driver, only the processor and Metal tests run. To test a driver, put 
 | Driver | Where to get it | File |
 |---|---|---|
 | MoltenVK 1.4.2 | github.com/KhronosGroup/MoltenVK, release v1.4.2 | `MoltenVK-macos.tar` |
-| MetalVulkan 14.0 | github.com/metalsharp/MetalVulkan, release v14.0 | `moltenvk-v14.0-universal.tar.zst` |
 | KosmicKrisp | ships in the Vulkan SDK for macOS (vulkan.lunarg.com); needs macOS 26 | `libvulkan_kosmickrisp.dylib`: found by itself if the SDK is in `~/VulkanSDK`, else copy it into `drivers` |
 
 Any file named `libMoltenVK*.dylib` or `libvulkan_*.dylib` in `drivers` is tested. The script also looks in the usual places of the Vulkan SDK and Homebrew. The report lists the SHA-256 of every archive and library it used.
@@ -39,13 +42,11 @@ Any file named `libMoltenVK*.dylib` or `libvulkan_*.dylib` in `drivers` is teste
 To check a download before you use it, compare its SHA-256 with the one GitHub shows on the release page:
 
 ```sh
-shasum -a 256 drivers/moltenvk-v14.0-universal.tar.zst
 shasum -a 256 drivers/MoltenVK-macos.tar
 ```
 
 | File | SHA-256 |
 |---|---|
-| `moltenvk-v14.0-universal.tar.zst` | `2570599697f27a05b9d0d93dcef9a0e4fc8b822b3ea925d636b3b35eb249742a` |
 | `MoltenVK-macos.tar` (v1.4.2) | `f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e` |
 
 Two things can go wrong here:
@@ -63,7 +64,7 @@ Two things can go wrong here:
 | `cpu protect` | cost and grain of `mprotect` |
 | `mac gs`, `mac mem` | moving the `gs` base and back; two addresses for the same pages; placing views of a memory object |
 | `sys ...` | what a runtime needs from macOS in an x86-64 process: sleeping on a word, listing and stopping threads, kernel queues, asking what is mapped, free address ranges above 4 GiB, signals and page faults taken while `gs` is the program's own; what a signal handler is told of each kind of fault, and whether the registers it changes are the live ones when it returns |
-| `metal ...` | a Metal buffer laid over the program's own pages, with no copy, from an x86-64 and from an arm64 process |
+| `metal ...` | what the Metal device reports, a compute pass on a buffer of its own, and what small draws and passes cost, from an x86-64 and from an arm64 process. The tests that lay a buffer over the program's own memory are not in the normal run (see `--risky` above) |
 | `vulkan ...` | extensions, features and limits of each driver; then 1027 descriptors used by one compute pass and one draw, through descriptor sets (control, also with update-after-bind) and through descriptor heaps (typed tables, one mixed table, a sampler embedded in the pipeline, a null descriptor, small per-pass sets picked by a pushed index, a million-slot heap), each result compared with values computed on the CPU |
 
 The `bench` parts time things instead of checking them: 8000 small draws and 1000 small compute passes through each Vulkan driver and through Metal directly, the build of one long shader both ways, and a few CPU loops built for x86-64 and for arm64. They tell what a driver or Rosetta adds.

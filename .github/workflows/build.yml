@@ -7,7 +7,12 @@ permissions:
   contents: read
 jobs:
   mac:
-    runs-on: macos-latest
+    # Two images: whichever finds a free machine first tells enough.
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [macos-14, macos-15]
+    runs-on: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
       - run: ./run.sh -y
@@ -16,7 +21,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: report-mac
+          name: report-${{ matrix.image }}
           path: out/report.txt
   linux:
     runs-on: ubuntu-latest

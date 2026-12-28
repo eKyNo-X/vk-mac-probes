@@ -7,11 +7,11 @@ permissions:
   contents: read
 jobs:
   mac:
-    # Two images: whichever finds a free machine first tells enough.
+    # The Intel one, easier to get, checks the build and the processor tests; the Arm ones, Rosetta and Metal too.
     strategy:
       fail-fast: false
       matrix:
-        image: [macos-14, macos-15]
+        image: [macos-15-intel, macos-15, macos-26]
     runs-on: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4

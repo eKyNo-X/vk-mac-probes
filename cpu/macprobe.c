@@ -1,8 +1,9 @@
 /* macprobe: the parts of the processor and memory probes that only exist on
  * macOS, for an x86-64 process (so under Rosetta 2 on an Apple processor).
  *
- *   gs    where the gs base points, whether a program may move it and put
- *         it back, and what that costs
+ *   gs    where the gs base points, whether a per-thread value of the system's
+ *         can be read straight through it, whether a program may move the base
+ *         and put it back, and what that costs
  *   mem   Mach memory: page sizes, two addresses for the same pages, views of
  *         a memory object at chosen addresses, and at which grain
  *
@@ -147,9 +148,36 @@ static void gs_wrgsbase(void) {
     printf("%s wrgsbase runs, %llu ns for one swap there and back, values %s", ok ? "OK" : "WRONG", (unsigned long long)(t / rounds), ok ? "right" : "wrong");
 }
 
+/* A per-thread value of the system's, read straight through gs: the slot of
+ * key k is at gs:[k * 8]. If this holds, a program can keep a pointer of its
+ * own per thread and reach it in one instruction, with no change of the base. */
+static pthread_key_t slot_key;
+static void *slot_thread(void *out) {
+    pthread_setspecific(slot_key, (void *)0x7777);
+    *(uint64_t *)out = gs_read((uint64_t)slot_key * 8);
+    return NULL;
+}
+static void gs_slot(void) {
+    if (pthread_key_create(&slot_key, NULL) != 0) { printf("SKIP no key"); return; }
+    pthread_setspecific(slot_key, (void *)0x5a5a);
+    uint64_t here = gs_read((uint64_t)slot_key * 8), there = 0;
+    pthread_t t;
+    if (pthread_create(&t, NULL, slot_thread, &there) != 0) { printf("SKIP no thread"); return; }
+    pthread_join(t, NULL);
+    int ok = here == 0x5a5a && there == 0x7777 && gs_read((uint64_t)slot_key * 8) == 0x5a5a;
+    const int rounds = 100000000;
+    uint64_t sum = 0, t0 = now_ns();
+    for (int i = 0; i < rounds; i++) sum += gs_read((uint64_t)slot_key * 8);
+    t0 = now_ns() - t0;
+    printf("%s key %lu read through gs: this thread saw its own value %s, a second thread its own %s; %.2f ns a read%s",
+        ok ? "OK" : "WRONG", (unsigned long)slot_key, here == 0x5a5a ? "yes" : "no", there == 0x7777 ? "yes" : "no",
+        (double)t0 / rounds, sum == (uint64_t)rounds * 0x5a5a ? "" : " (sum wrong)");
+}
+
 static void group_gs(void) {
     run_case("gs", "where", gs_where);
     run_case("gs", "where_second_thread", gs_where_thread);
+    run_case("gs", "slot", gs_slot);
     run_case("gs", "rdgsbase", gs_rdgsbase);
     run_case("gs", "swap", gs_swap);
     run_case("gs", "swap_cost", gs_swap_cost);

@@ -62,7 +62,7 @@ Two things can go wrong here:
 | `cpu fault` | a store that hits a read-only page (plain, AVX, masked, half-float, `rep movsb`): can the handler unprotect and resume. This is where a hang is expected on some systems |
 | `cpu protect` | cost and grain of `mprotect` |
 | `mac gs`, `mac mem` | moving the `gs` base and back; two addresses for the same pages; placing views of a memory object |
-| `sys ...` | what a runtime needs from macOS in an x86-64 process: sleeping on a word, listing and stopping threads, kernel queues, asking what is mapped, free address ranges above 4 GiB, signals and page faults taken while `gs` is the program's own |
+| `sys ...` | what a runtime needs from macOS in an x86-64 process: sleeping on a word, listing and stopping threads, kernel queues, asking what is mapped, free address ranges above 4 GiB, signals and page faults taken while `gs` is the program's own; what a signal handler is told of each kind of fault, and whether the registers it changes are the live ones when it returns |
 | `metal ...` | a Metal buffer laid over the program's own pages, with no copy, from an x86-64 and from an arm64 process |
 | `vulkan ...` | extensions, features and limits of each driver; then 1027 descriptors used by one compute pass and one draw, through descriptor sets (control, also with update-after-bind) and through descriptor heaps (typed tables, one mixed table, a sampler embedded in the pipeline, a null descriptor, small per-pass sets picked by a pushed index, a million-slot heap), each result compared with values computed on the CPU |
 

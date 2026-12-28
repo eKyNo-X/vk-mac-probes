@@ -133,6 +133,7 @@ run 120 "sys region" "$bin/macsys" region
 run 60 "sys address" "$bin/macsys" address
 [ "$system" = Darwin ] && run 60 "sys address (linked high)" "$bin/macsys-high" address
 run 120 "sys signal" "$bin/macsys" signal
+run 120 "sys saved" "$bin/macsys" saved
 for a in $archs; do
     run 120 "cpu bench ($a)" "$bin/cpubench-$a"
 done

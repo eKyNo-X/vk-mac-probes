@@ -12,6 +12,9 @@
  *            4 GiB are free (run.sh also builds this file linked elsewhere)
  *   signal   a signal and a page fault taken while the gs base is the program's own:
  *            which base the handler sees, and which base is live after it returns
+ *   saved    what a handler is told of each kind of fault (signal, trap number, error
+ *            code, address), where the saved state lies, and whether registers it
+ *            changes there are the live ones afterwards, 256-bit ones included
  *
  * Usage: macsys [group...]   (no argument: every group)
  * Output as cpuprobe. On another system it prints one SKIP line.
@@ -389,11 +392,220 @@ static void group_signal(void) {
     run_case("signal", "fault_with_our_gs", signal_fault);
 }
 
+/* ---- saved: what a handler is told of a fault, and what it may change ---- */
+
+/* A runtime turns faults into the foreign code's own exceptions: its handler
+ * reads which fault it was from the saved state (the processor's trap number
+ * and error code, not only the signal), lays the exception out on the
+ * thread's stack, and changes the saved registers so that the thread goes on
+ * somewhere else when the handler returns. Each case below makes one fault,
+ * says what the handler was told, and whether the changed registers (the
+ * instruction pointer, the stack pointer, an argument, one flag) were the
+ * live ones afterwards. */
+
+#define ARGUMENT 0x5152535455565758ull
+#define OWN_STACK 65536u
+
+static struct {
+    volatile int count, sig, code, mcsize, carry_set, on_own, own_known, local_on_own;
+    volatile uint64_t addr, trap, err, rip, uc, mc, local, flags_before;
+} told;
+static uint8_t *own_stack;                 /* where the handler sends the stack pointer */
+static void (*volatile go_to)(void);       /* where it sends the instruction pointer */
+static const char *volatile what, *volatile intel;
+static volatile uint64_t fault_at;         /* the address the case faults on, 0 if it has none */
+static stack_t signal_stack;               /* the signal stack of saved.on_signal_stack */
+
+uint8_t saved_ymm_seen[32] __attribute__((used));
+__attribute__((used, noreturn)) void saved_landed(uint64_t argument, uint64_t flags);
+void saved_entry(void), saved_ymm_entry(void), saved_int3(void), saved_ud2(void);
+__asm__(
+    ".text\n"
+    ".globl _saved_int3\n_saved_int3:\n  int3\n  ret\n"
+    ".globl _saved_ud2\n_saved_ud2:\n  ud2\n  ret\n"
+    /* The flags as the thread has them on arrival, before anything changes them. */
+    ".globl _saved_entry\n_saved_entry:\n  pushfq\n  popq %rsi\n  jmp _saved_landed\n"
+    ".globl _saved_ymm_entry\n_saved_ymm_entry:\n  vmovdqu %ymm0, _saved_ymm_seen(%rip)\n  jmp _saved_entry\n");
+
+static void saved_handler(int sig, siginfo_t *si, void *ctx) {
+    ucontext_t *uc = ctx;
+    int local = 0;
+    if (told.count++ > 0) _exit(3);        /* the fault came back: the changed instruction pointer was not taken */
+    told.sig = sig; told.code = si->si_code; told.addr = (uint64_t)(uintptr_t)si->si_addr;
+    told.trap = uc->uc_mcontext->__es.__trapno; told.err = uc->uc_mcontext->__es.__err;
+    told.rip = uc->uc_mcontext->__ss.__rip; told.mcsize = (int)uc->uc_mcsize;
+    told.uc = (uint64_t)(uintptr_t)uc; told.mc = (uint64_t)(uintptr_t)uc->uc_mcontext; told.local = (uint64_t)(uintptr_t)&local;
+    if (signal_stack.ss_size) {
+        stack_t now;
+        memset(&now, 0, sizeof now);
+        told.own_known = sigaltstack(NULL, &now) == 0 && now.ss_sp == signal_stack.ss_sp && now.ss_size == signal_stack.ss_size;
+        told.on_own = (now.ss_flags & SS_ONSTACK) != 0;
+        told.local_on_own = (uintptr_t)&local - (uintptr_t)signal_stack.ss_sp < signal_stack.ss_size;
+    }
+    told.flags_before = uc->uc_mcontext->__ss.__rflags;
+    told.carry_set = !(told.flags_before & 1);
+    uc->uc_mcontext->__ss.__rflags = (told.flags_before & ~1ull) | (uint64_t)told.carry_set;
+    uc->uc_mcontext->__ss.__rip = (uint64_t)(uintptr_t)go_to;
+    uc->uc_mcontext->__ss.__rsp = (uint64_t)(uintptr_t)(own_stack + OWN_STACK - 64) - 8;
+    uc->uc_mcontext->__ss.__rdi = ARGUMENT;
+}
+
+void saved_landed(uint64_t argument, uint64_t flags) {
+    int local = 0;
+    int stack_ok = (uintptr_t)&local - (uintptr_t)own_stack < OWN_STACK;
+    int ok = argument == ARGUMENT && stack_ok && (int)(flags & 1) == told.carry_set;
+    uint64_t low = told.mc < told.uc ? told.mc : told.uc;
+    printf("%s %s: the handler was told signal %d, code %d, trap %llu, error code 0x%llx", ok ? "OK" : "WRONG", what,
+        told.sig, told.code, (unsigned long long)told.trap, (unsigned long long)told.err);
+    if (fault_at) printf(", %s", told.addr == fault_at ? "the address that faulted" : "ANOTHER address than the one that faulted");
+    if (fault_at && told.rip == fault_at) printf(" (it is the instruction's own)");
+    if (what[0] == 'i' || what[0] == 'u') /* int3, undefined instruction */
+        printf(", instruction pointer %lld byte(s) after the instruction's start", (long long)(told.rip - (uint64_t)(uintptr_t)(what[0] == 'i' ? saved_int3 : saved_ud2)));
+    printf(" (an Intel Mac: %s). Saved state: %d bytes, %lld bytes %s the context; the handler's own frame %lld bytes below the lower of the two.",
+        intel, told.mcsize, (long long)(told.mc < told.uc ? told.uc - told.mc : told.mc - told.uc), told.mc < told.uc ? "below" : "above",
+        (long long)(low - told.local));
+    if (signal_stack.ss_size)
+        printf(" Signal stack: the system %s it when asked from the handler, says the thread %s on it, and the handler's frame %s in it.",
+            told.own_known ? "names" : "DOES NOT name", told.on_own ? "is" : "IS NOT", told.local_on_own ? "is" : "IS NOT");
+    printf(" After the handler returned: the argument register %s, the stack pointer %s, the carry flag %s.",
+        argument == ARGUMENT ? "as set" : "NOT as set", stack_ok ? "as set" : "NOT as set", (int)(flags & 1) == told.carry_set ? "as set" : "NOT as set");
+    if (go_to == saved_ymm_entry) {
+        int upper = 1;
+        for (int i = 16; i < 32; i++) upper &= saved_ymm_seen[i] == (uint8_t)(0xA0 + i);
+        printf(" Upper half of ymm0: %s; after the handler returned, %s.",
+            told.own_known < 0 ? "NOT passed to the handler (the plain saved state)" : told.own_known ? "passed to the handler as the program had it" : "passed to the handler, but NOT as the program had it",
+            upper ? "as the handler set it" : "NOT as the handler set it");
+    }
+    printf("\n");
+    fflush(stdout);
+    _exit(0);
+}
+
+static void saved_arm(const char *name, const char *on_intel, uint64_t at) {
+    what = name; intel = on_intel; fault_at = at;
+    if (!go_to) go_to = saved_entry;
+    own_stack = mmap(NULL, OWN_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = saved_handler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    static const int all[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP };
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) sigaction(all[i], &sa, NULL);
+}
+static void saved_not_reached(void) { printf("WRONG %s: no fault, the instruction ran", what); }
+
+static void saved_read_unmapped(void) {
+    uint8_t *page = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    munmap(page, PAGE);
+    saved_arm("a read of unmapped memory", "SIGSEGV, trap 14, error code without bit 1", (uint64_t)(uintptr_t)page + 0x123);
+    (void)*(volatile uint8_t *)(page + 0x123);
+    saved_not_reached();
+}
+static void saved_write_readonly(void) {
+    uint8_t *page = mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    saved_arm("a write to a read-only page", "SIGBUS, trap 14, error code with bit 1", (uint64_t)(uintptr_t)page + 0x123);
+    *(volatile uint8_t *)(page + 0x123) = 1;
+    saved_not_reached();
+}
+static void saved_fetch(void) {
+    uint8_t *page = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    page[0] = 0xC3; /* ret */
+    saved_arm("a call into a page that may not run", "SIGBUS, trap 14, error code with bit 4", (uint64_t)(uintptr_t)page);
+    ((void (*)(void))(uintptr_t)page)();
+    saved_not_reached();
+}
+static void saved_bad_address(void) {
+    saved_arm("a read of an address no pointer can hold", "SIGSEGV, code 0, trap 13", 0);
+    (void)*(volatile uint8_t *)(uintptr_t)0x0000900000000000ull;
+    saved_not_reached();
+}
+static void saved_undefined(void) {
+    saved_arm("undefined instruction", "SIGILL, trap 6, 0 bytes after", 0);
+    saved_ud2();
+    saved_not_reached();
+}
+static void saved_breakpoint(void) {
+    saved_arm("int3", "SIGTRAP, trap 3, 1 byte after", 0);
+    saved_int3();
+    saved_not_reached();
+}
+static void saved_divide(void) {
+    volatile int zero = 0, one = 1;
+    saved_arm("a division by zero", "SIGFPE, code 7, trap 0", 0);
+    one = one / zero;
+    saved_not_reached();
+}
+static void saved_on_signal_stack(void) {
+    signal_stack.ss_sp = mmap(NULL, OWN_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    signal_stack.ss_size = OWN_STACK;
+    sigaltstack(&signal_stack, NULL);
+    saved_write_readonly();
+}
+/* The upper halves of the 256-bit registers are not in the plain saved
+ * state: are they passed, and is a changed one live after the handler? */
+static void saved_ymm_handler(int sig, siginfo_t *si, void *ctx) {
+    ucontext_t *uc = ctx;
+    if ((size_t)uc->uc_mcsize >= sizeof(struct __darwin_mcontext_avx64)) {
+        struct __darwin_mcontext_avx64 *wide = (struct __darwin_mcontext_avx64 *)uc->uc_mcontext;
+        uint8_t *upper = (uint8_t *)&wide->__fs.__fpu_ymmh0;
+        told.own_known = 1;
+        for (int i = 0; i < 16; i++) told.own_known &= upper[i] == (uint8_t)(0x50 + i);
+        for (int i = 0; i < 16; i++) upper[i] = (uint8_t)(0xA0 + 16 + i);
+    } else {
+        told.own_known = -1;
+    }
+    saved_handler(sig, si, ctx);
+}
+static void saved_ymm(void) {
+    if (!__builtin_cpu_supports("avx")) { printf("SKIP no 256-bit registers here"); return; }
+    static uint8_t pattern[32];
+    for (int i = 0; i < 32; i++) pattern[i] = (uint8_t)(0x40 + i);
+    uint8_t *page = mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    go_to = saved_ymm_entry;
+    saved_arm("a fault with a 256-bit register in use", "SIGBUS, trap 14, 1032 bytes of saved state or more", (uint64_t)(uintptr_t)page);
+    struct sigaction sa;
+    sigaction(SIGBUS, NULL, &sa);
+    sa.sa_sigaction = saved_ymm_handler;
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGSEGV, &sa, NULL);
+    /* The register is loaded and the fault made with no compiled code in between. */
+    __asm__ volatile("vmovdqu (%0), %%ymm0\n  movb $1, (%1)" : : "r"(pattern), "r"(page) : "xmm0", "memory");
+    saved_not_reached();
+}
+/* What a runtime runs to put a thread's whole state back: the processor's
+ * own save and restore of it. A crash here is an instruction the translator lacks. */
+static void saved_xsave(void) {
+    if (!__builtin_cpu_supports("avx")) { printf("SKIP no 256-bit registers here"); return; }
+    uint32_t low = 0, high = 0;
+    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+    uint8_t *image = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    __asm__ volatile("xsave64 (%0)" : : "r"(image), "a"(7u), "d"(0u) : "memory");
+    uint64_t header;
+    memcpy(&header, image + 512, 8);
+    __asm__ volatile("xrstor64 (%0)" : : "r"(image), "a"(7u), "d"(0u) : "memory");
+    printf("%s xgetbv, xsave64 and xrstor64 ran: enabled state 0x%llx, the saved image says 0x%llx is in it",
+        (low & 6) == 6 ? "OK" : "WRONG", (unsigned long long)(((uint64_t)high << 32) | low), (unsigned long long)header);
+}
+
+static void group_saved(void) {
+    run_case("saved", "read_unmapped", saved_read_unmapped);
+    run_case("saved", "write_readonly", saved_write_readonly);
+    run_case("saved", "fetch", saved_fetch);
+    run_case("saved", "bad_address", saved_bad_address);
+    run_case("saved", "undefined", saved_undefined);
+    run_case("saved", "breakpoint", saved_breakpoint);
+    run_case("saved", "divide", saved_divide);
+    run_case("saved", "on_signal_stack", saved_on_signal_stack);
+    run_case("saved", "ymm", saved_ymm);
+    run_case("saved", "xsave", saved_xsave);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     static const struct { const char *name; void (*run)(void); } groups[] = {
         { "wait", group_wait }, { "thread", group_thread }, { "event", group_event }, { "region", group_region },
-        { "address", group_address }, { "signal", group_signal } };
+        { "address", group_address }, { "signal", group_signal }, { "saved", group_saved } };
     for (size_t g = 0; g < sizeof groups / sizeof groups[0]; g++) {
         int wanted = argc < 2;
         for (int i = 1; i < argc; i++) wanted |= strcmp(argv[i], groups[g].name) == 0;

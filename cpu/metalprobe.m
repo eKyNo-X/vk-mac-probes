@@ -207,11 +207,24 @@ static NSString *const kBenchSource =
     @"    data[(number & 15u) * 64u + id] += which;\n"
     @"}\n";
 
+/* Processor time of the whole process, every thread, as vkprobe counts it. */
+static double cpu_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+static double cpu_spent[BENCH_ROUNDS];
+
 static void bench_say(const char *what, unsigned count, const double *recorded, const double *ran) {
-    double r = recorded[0], g = ran[0];
-    for (int i = 1; i < BENCH_ROUNDS; i++) { if (recorded[i] < r) r = recorded[i]; if (ran[i] < g) g = ran[i]; }
-    printf("bench metal %s (%s): %u, best of %d rounds: recorded in %.3f ms (%.3f us each), submitted and finished in %.3f ms\n",
-        what, arch(), count, BENCH_ROUNDS, r, r * 1000.0 / count, g);
+    double r = recorded[0], g = ran[0], total = recorded[0] + ran[0], cpu = cpu_spent[0];
+    for (int i = 1; i < BENCH_ROUNDS; i++) {
+        if (recorded[i] < r) r = recorded[i];
+        if (ran[i] < g) g = ran[i];
+        if (recorded[i] + ran[i] < total) total = recorded[i] + ran[i];
+        if (cpu_spent[i] < cpu) cpu = cpu_spent[i];
+    }
+    printf("bench metal %s (%s): %u, best of %d rounds: recorded in %.3f ms, submitted and finished in %.3f ms, both %.3f ms (%.3f us each), processor time of the process %.3f ms\n",
+        what, arch(), count, BENCH_ROUNDS, r, g, total, total * 1000.0 / count, cpu);
 }
 
 static void case_bench(void) {
@@ -242,7 +255,7 @@ static void case_bench(void) {
             pass.colorAttachments[0].texture = target;
             pass.colorAttachments[0].loadAction = MTLLoadActionClear;
             pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-            double t = now_ms();
+            double t = now_ms(), c0 = cpu_ms();
             id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
             [encoder setRenderPipelineState:draws];
             [encoder setViewport:(MTLViewport){ 0, 0, 8, 8, 0, 1 }];
@@ -258,6 +271,7 @@ static void case_bench(void) {
             [commands commit];
             [commands waitUntilCompleted];
             ran[round] = now_ms() - t;
+            cpu_spent[round] = cpu_ms() - c0;
             if (commands.error != nil) { printf("CASE metal.bench: WRONG draws failed: %s\n", commands.error.localizedDescription.UTF8String); return; }
         }
     }
@@ -265,7 +279,7 @@ static void case_bench(void) {
     for (int round = 0; round < BENCH_ROUNDS; round++) {
         @autoreleasepool {
             id<MTLCommandBuffer> commands = [queue commandBuffer];
-            double t = now_ms();
+            double t = now_ms(), c0 = cpu_ms();
             id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
             [encoder setComputePipelineState:passes];
             [encoder setBuffer:data offset:0 atIndex:0];
@@ -281,6 +295,7 @@ static void case_bench(void) {
             [commands commit];
             [commands waitUntilCompleted];
             ran[round] = now_ms() - t;
+            cpu_spent[round] = cpu_ms() - c0;
             if (commands.error != nil) { printf("CASE metal.bench: WRONG passes failed: %s\n", commands.error.localizedDescription.UTF8String); return; }
         }
     }

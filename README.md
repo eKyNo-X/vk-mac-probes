@@ -12,7 +12,7 @@ Everything builds on your Mac from the source in this folder. One script runs it
 - **Save your work.** Some tests stress the graphics driver and Rosetta on purpose. The screen can freeze for a few seconds. Worst case, you have to restart the Mac.
 - You need the Xcode command line tools: `xcode-select --install`
 - You need Rosetta 2. If the report says it is missing: `softwareupdate --install-rosetta`
-- No password is asked. Nothing is installed. Nothing is sent anywhere. The script only writes in the `out` folder.
+- No password is asked. Nothing is installed. Nothing is sent anywhere. The script only writes in the `out` folder; a graphics driver may keep a shader cache of its own in your Library folder.
 
 ## Run it
 
@@ -62,6 +62,7 @@ Two things can go wrong here:
 | `cpu fault` | a store that hits a read-only page (plain, AVX, masked, half-float, `rep movsb`): can the handler unprotect and resume. This is where a hang is expected on some systems |
 | `cpu protect` | cost and grain of `mprotect` |
 | `mac gs`, `mac mem` | moving the `gs` base and back; two addresses for the same pages; placing views of a memory object |
+| `sys ...` | what a runtime needs from macOS in an x86-64 process: sleeping on a word, listing and stopping threads, kernel queues, asking what is mapped, free address ranges above 4 GiB, signals and page faults taken while `gs` is the program's own |
 | `metal ...` | a Metal buffer laid over the program's own pages, with no copy, from an x86-64 and from an arm64 process |
 | `vulkan ...` | extensions, features and limits of each driver; then 1027 descriptors used by one compute pass and one draw, through descriptor sets (control, also with update-after-bind) and through descriptor heaps (typed tables, one mixed table, a sampler embedded in the pipeline, a null descriptor, small per-pass sets picked by a pushed index, a million-slot heap), each result compared with values computed on the CPU |
 
@@ -72,7 +73,7 @@ Each test runs in its own process and is stopped after a time limit, so a hang s
 ## For developers
 
 - `vk/vkprobe.c`, `cpu/cpuprobe.c` and `tools/watch.c` build and pass on Linux (the Vulkan part against Mesa's lavapipe, clean under the Khronos validation layer).
-- `cpu/macprobe.c` and `cpu/metalprobe.m` are Mac-only.
+- `cpu/macprobe.c`, `cpu/macsys.c` and `cpu/metalprobe.m` are Mac-only.
 - The shaders are in `shaders/tables.hlsl`; the SPIR-V is checked in (`shaders/spv.h`, rebuilt by `shaders/build.sh` with DirectXShaderCompiler).
 - On Linux: `VKPROBE_DRIVERS=/path/to/libvulkan_lvp.so VKPROBE_REQUIRE_CPU=1 ./run.sh -y`. The script never looks for drivers by itself on Linux.
 

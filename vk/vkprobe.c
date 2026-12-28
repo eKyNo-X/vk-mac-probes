@@ -650,10 +650,26 @@ static VkPipeline compute_pipeline, draw_pipeline;
 static int benching;
 static VkPipeline bench_draw_pipeline; /* as the draw pipeline, on 8 by 8 pixels */
 
+/* Processor time of the whole process, every thread: a driver may only note
+ * the commands when they are recorded and do its work at submission, on
+ * threads of its own. Compare the totals, not the parts. */
+static double cpu_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+static double cpu_spent[BENCH_ROUNDS];
+
 static void bench_say(const char *what, unsigned count, const double *recorded, const double *ran) {
-    double r = recorded[0], g = ran[0];
-    for (int i = 1; i < BENCH_ROUNDS; i++) { if (recorded[i] < r) r = recorded[i]; if (ran[i] < g) g = ran[i]; }
-    printf("bench %s: %u, best of %d rounds: recorded in %.3f ms (%.3f us each), submitted and finished in %.3f ms\n", what, count, BENCH_ROUNDS, r, r * 1000.0 / count, g);
+    double r = recorded[0], g = ran[0], total = recorded[0] + ran[0], cpu = cpu_spent[0];
+    for (int i = 1; i < BENCH_ROUNDS; i++) {
+        if (recorded[i] < r) r = recorded[i];
+        if (ran[i] < g) g = ran[i];
+        if (recorded[i] + ran[i] < total) total = recorded[i] + ran[i];
+        if (cpu_spent[i] < cpu) cpu = cpu_spent[i];
+    }
+    printf("bench %s: %u, best of %d rounds: recorded in %.3f ms, submitted and finished in %.3f ms, both %.3f ms (%.3f us each), processor time of the process %.3f ms\n",
+        what, count, BENCH_ROUNDS, r, g, total, total * 1000.0 / count, cpu);
 }
 static const uint32_t *pixel_code = spv_pixel;
 static size_t pixel_bytes = sizeof spv_pixel;
@@ -859,7 +875,7 @@ static void test_sets(int late) {
         /* Each draw is told its number and has one set bound again; each pass likewise. */
         for (int round = 0; round < BENCH_ROUNDS; round++) {
             cb = begin();
-            double t0 = now_ms();
+            double t0 = now_ms(), c0 = cpu_ms();
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 4, sets, 0, NULL);
             vkCmdPushConstants(cb, layout, range.stageFlags, 0, 16, counts);
             bench_pass(cb);
@@ -871,11 +887,12 @@ static void test_sets(int late) {
             vkCmdEndRendering(cb);
             recorded[round] = now_ms() - t0;
             ran[round] = run(cb);
+            cpu_spent[round] = cpu_ms() - c0;
         }
         bench_say("draws", BENCH_DRAWS, recorded, ran);
         for (int round = 0; round < BENCH_ROUNDS; round++) {
             cb = begin();
-            double t0 = now_ms();
+            double t0 = now_ms(), c0 = cpu_ms();
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, own_pipeline);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 5, sets, 0, NULL);
             vkCmdPushConstants(cb, layout, range.stageFlags, 0, 16, counts);
@@ -887,6 +904,7 @@ static void test_sets(int late) {
             }
             recorded[round] = now_ms() - t0;
             ran[round] = run(cb);
+            cpu_spent[round] = cpu_ms() - c0;
         }
         bench_say("passes", BENCH_PASSES, recorded, ran);
         finish(ok ? "PASS" : "FAIL", "benches through descriptor sets");
@@ -1105,7 +1123,7 @@ static void test_heap(enum heap_mode mode) {
         /* Each draw is told its number and its table by two pushes of 4 bytes; each pass likewise. */
         for (int round = 0; round < BENCH_ROUNDS; round++) {
             cb = begin();
-            double t0 = now_ms();
+            double t0 = now_ms(), c0 = cpu_ms();
             vkCmdBindSamplerHeapEXT(cb, &bind_samplers);
             vkCmdBindResourceHeapEXT(cb, &bind);
             vkCmdPushDataEXT(cb, &push);
@@ -1120,11 +1138,12 @@ static void test_heap(enum heap_mode mode) {
             vkCmdEndRendering(cb);
             recorded[round] = now_ms() - t0;
             ran[round] = run(cb);
+            cpu_spent[round] = cpu_ms() - c0;
         }
         bench_say("draws", BENCH_DRAWS, recorded, ran);
         for (int round = 0; round < BENCH_ROUNDS; round++) {
             cb = begin();
-            double t0 = now_ms();
+            double t0 = now_ms(), c0 = cpu_ms();
             vkCmdBindSamplerHeapEXT(cb, &bind_samplers);
             vkCmdBindResourceHeapEXT(cb, &bind);
             vkCmdPushDataEXT(cb, &push);
@@ -1139,6 +1158,7 @@ static void test_heap(enum heap_mode mode) {
             }
             recorded[round] = now_ms() - t0;
             ran[round] = run(cb);
+            cpu_spent[round] = cpu_ms() - c0;
         }
         bench_say("passes", BENCH_PASSES, recorded, ran);
         finish(ok ? "PASS" : "FAIL", "benches through heaps");

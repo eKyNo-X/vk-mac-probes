@@ -78,6 +78,9 @@ build watch $flags tools/watch.c
 if [ "$system" = Darwin ]; then
     build cpuprobe $flags -arch x86_64 cpu/cpuprobe.c
     build macprobe $flags -arch x86_64 cpu/macprobe.c
+    build macsys $flags -arch x86_64 cpu/macsys.c
+    # The same program linked far from the low addresses, to see what that frees there.
+    build macsys-high $flags -arch x86_64 -Wl,-image_base,0x600000000000 cpu/macsys.c
     for a in x86_64 arm64; do
         build "cpubench-$a" $flags -arch "$a" cpu/bench.c
         build "metalprobe-$a" -O2 -arch "$a" -fobjc-arc cpu/metalprobe.m -framework Metal -framework Foundation -framework CoreGraphics
@@ -87,6 +90,7 @@ if [ "$system" = Darwin ]; then
 else
     [ "$machine" = x86_64 ] && build cpuprobe $flags cpu/cpuprobe.c
     build macprobe $flags cpu/macprobe.c
+    build macsys $flags cpu/macsys.c
     build "cpubench-$machine" $flags cpu/bench.c -lm
     build "vkprobe-$machine" $flags -Ithird_party/vulkan vk/vkprobe.c -ldl
     archs="$machine"
@@ -122,6 +126,13 @@ run 120 "cpu protect" "$bin/cpuprobe" protect
 run 300 "cpu fault" "$bin/cpuprobe" fault
 run 120 "mac mem" "$bin/macprobe" mem
 run 180 "mac gs" "$bin/macprobe" gs
+run 120 "sys wait" "$bin/macsys" wait
+run 120 "sys thread" "$bin/macsys" thread
+run 60 "sys event" "$bin/macsys" event
+run 120 "sys region" "$bin/macsys" region
+run 60 "sys address" "$bin/macsys" address
+[ "$system" = Darwin ] && run 60 "sys address (linked high)" "$bin/macsys-high" address
+run 120 "sys signal" "$bin/macsys" signal
 for a in $archs; do
     run 120 "cpu bench ($a)" "$bin/cpubench-$a"
 done

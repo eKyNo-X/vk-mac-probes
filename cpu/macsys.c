@@ -497,8 +497,9 @@ static void saved_not_reached(void) { printf("WRONG %s: no fault, the instructio
 
 static void saved_read_unmapped(void) {
     uint8_t *page = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    munmap(page, PAGE);
     saved_arm("a read of unmapped memory", "SIGSEGV, trap 14, error code without bit 1", (uint64_t)(uintptr_t)page + 0x123);
+    /* Unmapped last, with nothing mapped after it: a later mapping could take its place. */
+    munmap(page, PAGE);
     (void)*(volatile uint8_t *)(page + 0x123);
     saved_not_reached();
 }

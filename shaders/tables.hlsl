@@ -54,6 +54,21 @@ void cs_own(uint3 id : SV_DispatchThreadID) {
     result[i] = (i * 2654435761u) ^ own_words[i & 3] ^ (texel_word(c) * 31u) ^ counts.salt;
 }
 
+// Compute, a long program: about as many instructions as a large shader of a
+// game, to time what a driver takes to build it. The result is checked too.
+#define STEP(k) a = a * 1664525u + 1013904223u + (k); b ^= (a >> 7) + own_words[(a >> 3) & 3]; if (b & 1) a += b; else a ^= b << 1;
+#define S4(k) STEP(k) STEP((k) + 1) STEP((k) + 2) STEP((k) + 3)
+#define S16(k) S4(k) S4((k) + 4) S4((k) + 8) S4((k) + 12)
+#define S64(k) S16(k) S16((k) + 16) S16((k) + 32) S16((k) + 48)
+#define S256(k) S64(k) S64((k) + 64) S64((k) + 128) S64((k) + 192)
+
+[numthreads(64, 1, 1)]
+void cs_big(uint3 id : SV_DispatchThreadID) {
+    uint a = id.x, b = counts.salt;
+    S256(0) S256(256)
+    result[id.x] = a ^ b;
+}
+
 // Draw: one triangle over the whole target, no vertex buffer.
 float4 vs_main(uint v : SV_VertexID) : SV_Position {
     return float4(float((v << 1) & 2) * 2.0 - 1.0, float(v & 2) * 2.0 - 1.0, 0.0, 1.0);

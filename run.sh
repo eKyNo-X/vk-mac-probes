@@ -79,6 +79,7 @@ if [ "$system" = Darwin ]; then
     build cpuprobe $flags -arch x86_64 cpu/cpuprobe.c
     build macprobe $flags -arch x86_64 cpu/macprobe.c
     for a in x86_64 arm64; do
+        build "cpubench-$a" $flags -arch "$a" cpu/bench.c
         build "metalprobe-$a" -O2 -arch "$a" -fobjc-arc cpu/metalprobe.m -framework Metal -framework Foundation -framework CoreGraphics
         build "vkprobe-$a" $flags -arch "$a" -Ithird_party/vulkan vk/vkprobe.c
     done
@@ -86,6 +87,7 @@ if [ "$system" = Darwin ]; then
 else
     [ "$machine" = x86_64 ] && build cpuprobe $flags cpu/cpuprobe.c
     build macprobe $flags cpu/macprobe.c
+    build "cpubench-$machine" $flags cpu/bench.c -lm
     build "vkprobe-$machine" $flags -Ithird_party/vulkan vk/vkprobe.c -ldl
     archs="$machine"
 fi
@@ -120,11 +122,14 @@ run 120 "cpu protect" "$bin/cpuprobe" protect
 run 300 "cpu fault" "$bin/cpuprobe" fault
 run 120 "mac mem" "$bin/macprobe" mem
 run 180 "mac gs" "$bin/macprobe" gs
+for a in $archs; do
+    run 120 "cpu bench ($a)" "$bin/cpubench-$a"
+done
 
 # ---- Metal, in both kinds of process ----
 if [ "$system" = Darwin ]; then
     for a in x86_64 arm64; do
-        for t in info nocopy nocopy-4k alias reserve; do
+        for t in info nocopy nocopy-4k alias reserve bench long; do
             run 30 "metal $t ($a)" "$bin/metalprobe-$a" "$t"
         done
     done
@@ -172,7 +177,7 @@ while IFS= read -r lib; do
     if command -v lipo >/dev/null 2>&1; then say "driver_$n architectures: $(lipo -archs "$lib" 2>&1)"; fi
 done < "$list"
 
-tests="info sets sets-late heap-const heap-push heap-mixed heap-embedded heap-own heap-far"
+tests="info sets sets-late heap-const heap-push heap-mixed heap-embedded heap-own heap-far bench-sets bench-heap"
 n=0
 while IFS= read -r lib; do
     n=$((n + 1))

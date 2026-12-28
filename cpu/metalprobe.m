@@ -9,6 +9,8 @@
  *                         4 KiB only, as an x86-64 program would give
  *   metalprobe alias      the buffer laid over a second address of the same pages
  *   metalprobe reserve    how long wrapping 1, 4 and 16 GiB of untouched memory takes
+ *   metalprobe bench      8000 small draws and 1000 small compute passes, timed, as vkprobe's benches
+ *   metalprobe long       the build of one long compute program, timed, as vkprobe's
  *
  * One line per case: "CASE metal.name: OK|WRONG|INFO|SKIP details".
  * One case per run: run.sh starts each in its own process.
@@ -181,6 +183,170 @@ static void case_reserve(void) {
     printf(" (%s)\n", arch());
 }
 
+/* ---- benches: the same frame's worth of small draws and small compute
+ * passes as vkprobe's, given to Metal with nothing in between ---- */
+
+#define BENCH_DRAWS 8000u
+#define BENCH_PASSES 1000u
+#define BENCH_ROUNDS 5
+
+static NSString *const kBenchSource =
+    @"#include <metal_stdlib>\n"
+    @"using namespace metal;\n"
+    @"struct Corner { float4 position [[position]]; };\n"
+    @"vertex Corner bench_vertex(uint v [[vertex_id]]) {\n"
+    @"    Corner c;\n"
+    @"    c.position = float4(float((v << 1) & 2) * 2.0 - 1.0, float(v & 2) * 2.0 - 1.0, 0.0, 1.0);\n"
+    @"    return c;\n"
+    @"}\n"
+    @"fragment float4 bench_fragment(Corner in [[stage_in]], constant uint &number [[buffer(0)]], constant uint &table [[buffer(1)]]) {\n"
+    @"    return float4(float((number + table) & 255u) / 255.0, 0.0, 0.0, 1.0);\n"
+    @"}\n"
+    @"kernel void bench_pass(device uint *data [[buffer(0)]], constant uint &number [[buffer(1)]], constant uint &which [[buffer(2)]],\n"
+    @"                       uint id [[thread_position_in_grid]]) {\n"
+    @"    data[(number & 15u) * 64u + id] += which;\n"
+    @"}\n";
+
+static void bench_say(const char *what, unsigned count, const double *recorded, const double *ran) {
+    double r = recorded[0], g = ran[0];
+    for (int i = 1; i < BENCH_ROUNDS; i++) { if (recorded[i] < r) r = recorded[i]; if (ran[i] < g) g = ran[i]; }
+    printf("bench metal %s (%s): %u, best of %d rounds: recorded in %.3f ms (%.3f us each), submitted and finished in %.3f ms\n",
+        what, arch(), count, BENCH_ROUNDS, r, r * 1000.0 / count, g);
+}
+
+static void case_bench(void) {
+    id<MTLDevice> device = open_device("bench");
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:kBenchSource options:nil error:&error];
+    if (library == nil) { printf("CASE metal.bench: WRONG shaders did not compile: %s\n", error.localizedDescription.UTF8String); return; }
+    MTLRenderPipelineDescriptor *described = [[MTLRenderPipelineDescriptor alloc] init];
+    described.vertexFunction = [library newFunctionWithName:@"bench_vertex"];
+    described.fragmentFunction = [library newFunctionWithName:@"bench_fragment"];
+    described.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> draws = [device newRenderPipelineStateWithDescriptor:described error:&error];
+    id<MTLComputePipelineState> passes = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"bench_pass"] error:&error];
+    if (draws == nil || passes == nil) { printf("CASE metal.bench: WRONG no pipeline: %s\n", error.localizedDescription.UTF8String); return; }
+    MTLTextureDescriptor *picture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+    picture.usage = MTLTextureUsageRenderTarget;
+    picture.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> target = [device newTextureWithDescriptor:picture];
+    id<MTLBuffer> data = [device newBufferWithLength:16 * 64 * 4 options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (target == nil || data == nil || queue == nil) { printf("CASE metal.bench: WRONG no target, buffer or queue\n"); return; }
+    double recorded[BENCH_ROUNDS], ran[BENCH_ROUNDS];
+
+    for (int round = 0; round < BENCH_ROUNDS; round++) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = target;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            double t = now_ms();
+            id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+            [encoder setRenderPipelineState:draws];
+            [encoder setViewport:(MTLViewport){ 0, 0, 8, 8, 0, 1 }];
+            uint32_t table = 8;
+            for (uint32_t d = 0; d < BENCH_DRAWS; d++) {
+                [encoder setFragmentBytes:&d length:4 atIndex:0];
+                [encoder setFragmentBytes:&table length:4 atIndex:1];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            [encoder endEncoding];
+            recorded[round] = now_ms() - t;
+            t = now_ms();
+            [commands commit];
+            [commands waitUntilCompleted];
+            ran[round] = now_ms() - t;
+            if (commands.error != nil) { printf("CASE metal.bench: WRONG draws failed: %s\n", commands.error.localizedDescription.UTF8String); return; }
+        }
+    }
+    bench_say("draws", BENCH_DRAWS, recorded, ran);
+    for (int round = 0; round < BENCH_ROUNDS; round++) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            double t = now_ms();
+            id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+            [encoder setComputePipelineState:passes];
+            [encoder setBuffer:data offset:0 atIndex:0];
+            for (uint32_t k = 0; k < BENCH_PASSES; k++) {
+                uint32_t number = k % 16, which = (number * 7 + 2) % 16;
+                [encoder setBytes:&number length:4 atIndex:1];
+                [encoder setBytes:&which length:4 atIndex:2];
+                [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+            [encoder endEncoding];
+            recorded[round] = now_ms() - t;
+            t = now_ms();
+            [commands commit];
+            [commands waitUntilCompleted];
+            ran[round] = now_ms() - t;
+            if (commands.error != nil) { printf("CASE metal.bench: WRONG passes failed: %s\n", commands.error.localizedDescription.UTF8String); return; }
+        }
+    }
+    bench_say("passes", BENCH_PASSES, recorded, ran);
+    printf("CASE metal.bench: OK both benches ran (%s)\n", arch());
+}
+
+/* The long program of vkprobe (shaders/tables.hlsl, cs_big), written in Metal's own
+ * language: what Metal alone takes to build it, and whether it computes the same. */
+#define LONG_STEPS 512u
+
+static void case_long(void) {
+    id<MTLDevice> device = open_device("long");
+    NSMutableString *source = [NSMutableString stringWithString:
+        @"#include <metal_stdlib>\n"
+        @"using namespace metal;\n"
+        @"kernel void long_program(device uint *result [[buffer(0)]], const device uint *words [[buffer(1)]], constant uint &salt [[buffer(2)]],\n"
+        @"                         uint id [[thread_position_in_grid]]) {\n"
+        @"    uint a = id, b = salt;\n"];
+    for (unsigned k = 0; k < LONG_STEPS; k++)
+        [source appendFormat:@"    a = a * 1664525u + 1013904223u + %uu; b ^= (a >> 7) + words[(a >> 3) & 3]; if (b & 1) a += b; else a ^= b << 1;\n", k];
+    [source appendString:@"    result[id] = a ^ b;\n}\n"];
+
+    NSError *error = nil;
+    double t = now_ms();
+    id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
+    double library_ms = now_ms() - t;
+    if (library == nil) { printf("CASE metal.long: WRONG did not compile: %s\n", error.localizedDescription.UTF8String); return; }
+    t = now_ms();
+    id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"long_program"] error:&error];
+    double pipeline_ms = now_ms() - t;
+    if (pipeline == nil) { printf("CASE metal.long: WRONG no pipeline: %s\n", error.localizedDescription.UTF8String); return; }
+
+    const uint32_t words[4] = { 0x9e3779b9u, 0x7f4a7c15u, 0x85ebca6bu, 0xc2b2ae35u }, salt = 0x5eed1234u;
+    id<MTLBuffer> result = [device newBufferWithLength:64 * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> given = [device newBufferWithBytes:words length:sizeof words options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:result offset:0 atIndex:0];
+    [encoder setBuffer:given offset:0 atIndex:1];
+    [encoder setBytes:&salt length:4 atIndex:2];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [encoder endEncoding];
+    t = now_ms();
+    [commands commit];
+    [commands waitUntilCompleted];
+    double run_ms = now_ms() - t;
+    if (commands.error != nil) { printf("CASE metal.long: WRONG the run failed: %s\n", commands.error.localizedDescription.UTF8String); return; }
+
+    unsigned wrong = 0;
+    const uint32_t *got = result.contents;
+    for (uint32_t i = 0; i < 64; i++) {
+        uint32_t a = i, b = salt;
+        for (uint32_t k = 0; k < LONG_STEPS; k++) {
+            a = a * 1664525u + 1013904223u + k;
+            b ^= (a >> 7) + words[(a >> 3) & 3];
+            if (b & 1) a += b; else a ^= b << 1;
+        }
+        wrong += got[i] != (a ^ b);
+    }
+    printf("CASE metal.long: %s %u of 64 words right; source to library %.2f ms, library to pipeline %.2f ms, first run %.2f ms (%s)\n",
+        wrong ? "WRONG" : "OK", 64 - wrong, library_ms, pipeline_ms, run_ms, arch());
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
@@ -190,7 +356,9 @@ int main(int argc, char **argv) {
         else if (strcmp(which, "nocopy-4k") == 0) case_nocopy_4k();
         else if (strcmp(which, "alias") == 0) case_alias();
         else if (strcmp(which, "reserve") == 0) case_reserve();
-        else { fprintf(stderr, "usage: metalprobe info|nocopy|nocopy-4k|alias|reserve\n"); return 2; }
+        else if (strcmp(which, "bench") == 0) case_bench();
+        else if (strcmp(which, "long") == 0) case_long();
+        else { fprintf(stderr, "usage: metalprobe info|nocopy|nocopy-4k|alias|reserve|bench|long\n"); return 2; }
     }
     return 0;
 }

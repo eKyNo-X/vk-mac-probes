@@ -10,6 +10,8 @@
  *   vkprobe <library> heap-mixed  as heap-push, images and buffers in one table of same-size slots
  *   vkprobe <library> heap-embedded  as heap-push, the sampler given with the pipeline, one null descriptor
  *   vkprobe <library> heap-own    sixteen passes, each told by a pushed index which small set is its own
+ *   vkprobe <library> bench-sets  times 8000 small draws, 1000 small passes and the build of one long program, with sets
+ *   vkprobe <library> bench-heap  the same with heaps
  *
  * <library> is a driver (libvulkan_lvp.so, libMoltenVK.dylib, ...) or a Vulkan
  * loader. The probe opens that one file and nothing else, so it reaches no
@@ -588,6 +590,23 @@ static int check_own(void) {
     return wrong == 0;
 }
 
+#define BIG_STEPS 512u
+static int check_big(void) {
+    uint32_t wrong = 0, buffer = own_words(own_slot(0));
+    for (uint32_t i = 0; i < 64; i++) {
+        uint32_t a = i, b = SALT, got;
+        for (uint32_t k = 0; k < BIG_STEPS; k++) {
+            a = a * 1664525u + 1013904223u + k;
+            b ^= (a >> 7) + word_at(buffer, (a >> 3) & 3);
+            if (b & 1) a += b; else a ^= b << 1;
+        }
+        memcpy(&got, (char *)result.host + i * 4, 4);
+        wrong += got != (a ^ b);
+    }
+    printf("long_program: %u of 64 words right\n", 64 - wrong);
+    return wrong == 0;
+}
+
 static int check_draw(void) {
     uint32_t wrong = 0, first = UINT32_MAX, worst = 0, sum = 2166136261u;
     const uint8_t *got = readback.host;
@@ -622,6 +641,20 @@ static VkShaderModule module_of(const uint32_t *code, size_t bytes) {
 struct mappings { VkShaderDescriptorSetAndBindingMappingInfoEXT compute, pixel; };
 
 static VkPipeline compute_pipeline, draw_pipeline;
+
+/* The benches: a frame's worth of small draws and small compute passes, to
+ * time what the driver adds to each, and one long program to time its build. */
+#define BENCH_DRAWS 8000u
+#define BENCH_PASSES 1000u
+#define BENCH_ROUNDS 5
+static int benching;
+static VkPipeline bench_draw_pipeline; /* as the draw pipeline, on 8 by 8 pixels */
+
+static void bench_say(const char *what, unsigned count, const double *recorded, const double *ran) {
+    double r = recorded[0], g = ran[0];
+    for (int i = 1; i < BENCH_ROUNDS; i++) { if (recorded[i] < r) r = recorded[i]; if (ran[i] < g) g = ran[i]; }
+    printf("bench %s: %u, best of %d rounds: recorded in %.3f ms (%.3f us each), submitted and finished in %.3f ms\n", what, count, BENCH_ROUNDS, r, r * 1000.0 / count, g);
+}
 static const uint32_t *pixel_code = spv_pixel;
 static size_t pixel_bytes = sizeof spv_pixel;
 static const char *pixel_entry = "ps_main";
@@ -657,6 +690,35 @@ static void make_pipelines(VkPipelineLayout layout, const struct mappings *maps)
         .pMultisampleState = &samples, .pColorBlendState = &blend, .layout = layout };
     CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &g, NULL, &draw_pipeline));
     printf("draw_pipeline_ms: %.2f\n", now_ms() - t);
+    if (benching) {
+        viewport.width = viewport.height = 8;
+        scissor.extent.width = scissor.extent.height = 8;
+        CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &g, NULL, &bench_draw_pipeline));
+    }
+}
+
+/* A compute pipeline of `layout` (sets) or of `maps` (heaps); says how long the driver took. */
+static VkPipeline compute_of(const char *what, const uint32_t *code, size_t bytes, const char *entry, VkPipelineLayout layout, const VkShaderDescriptorSetAndBindingMappingInfoEXT *maps) {
+    VkPipelineCreateFlags2CreateInfo heap_flag = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, .flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT };
+    VkComputePipelineCreateInfo c = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .pNext = maps ? &heap_flag : NULL, .layout = layout,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = maps, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                   .module = module_of(code, bytes), .pName = entry } };
+    VkPipeline made;
+    double t = now_ms();
+    CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &c, NULL, &made));
+    printf("%s_pipeline_ms: %.2f\n", what, now_ms() - t);
+    return made;
+}
+
+/* Opens the pass the bench draws go to; vkCmdEndRendering closes it. */
+static void bench_pass(VkCommandBuffer cb) {
+    VkImageMemoryBarrier to_draw = barrier(target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &to_draw);
+    VkRenderingAttachmentInfo color = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = target_view, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
+    VkRenderingInfo info = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { SIDE, SIDE } }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &color };
+    vkCmdBeginRendering(cb, &info);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bench_draw_pipeline);
 }
 
 static void record_draw(VkCommandBuffer cb) {
@@ -681,7 +743,8 @@ static void record_draw(VkCommandBuffer cb) {
  * which has limits of its own, often far larger. */
 static void test_sets(int late) {
     const VkPhysicalDeviceLimits *l = &gpu_props.limits;
-    if (l->maxBoundDescriptorSets < 4) finish("SKIP", "only %u descriptor sets at once", l->maxBoundDescriptorSets);
+    const uint32_t set_count = benching ? 5 : 4; /* the benches add the small set of a pass */
+    if (l->maxBoundDescriptorSets < set_count) finish("SKIP", "only %u descriptor sets at once", l->maxBoundDescriptorSets);
     if (late) {
         VkPhysicalDeviceVulkan12Properties p12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
         VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p12 };
@@ -703,7 +766,7 @@ static void test_sets(int late) {
         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 0, VK_DESCRIPTOR_TYPE_SAMPLER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
     };
-    VkDescriptorSetLayout layouts[4];
+    VkDescriptorSetLayout layouts[5];
     for (int i = 0; i < 4; i++) {
         VkDescriptorBindingFlags binding_flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
         VkDescriptorSetLayoutBindingFlagsCreateInfo flags = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, .bindingCount = 1, .pBindingFlags = &binding_flags };
@@ -711,18 +774,23 @@ static void test_sets(int late) {
             .flags = late ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0, .bindingCount = 1, .pBindings = &bindings[i] };
         CHECK(vkCreateDescriptorSetLayout(device, &info, NULL, &layouts[i]));
     }
+    const VkDescriptorSetLayoutBinding own_bindings[2] = {
+        { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
+    VkDescriptorSetLayoutCreateInfo own_layout = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = own_bindings };
+    if (benching) CHECK(vkCreateDescriptorSetLayout(device, &own_layout, NULL, &layouts[4]));
     VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16 };
-    VkPipelineLayoutCreateInfo pl = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 4, .pSetLayouts = layouts, .pushConstantRangeCount = 1, .pPushConstantRanges = &range };
+    VkPipelineLayoutCreateInfo pl = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = set_count, .pSetLayouts = layouts, .pushConstantRangeCount = 1, .pPushConstantRanges = &range };
     VkPipelineLayout layout;
     CHECK(vkCreatePipelineLayout(device, &pl, NULL, &layout));
 
-    const VkDescriptorPoolSize sizes[3] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NBUF + 1 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, NIMG }, { VK_DESCRIPTOR_TYPE_SAMPLER, 2 } };
+    const VkDescriptorPoolSize sizes[3] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NBUF + 2 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, NIMG + 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 2 } };
     VkDescriptorPoolCreateInfo dp = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .flags = late ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0,
-        .maxSets = 4, .poolSizeCount = 3, .pPoolSizes = sizes };
+        .maxSets = 5, .poolSizeCount = 3, .pPoolSizes = sizes };
     VkDescriptorPool dpool;
     CHECK(vkCreateDescriptorPool(device, &dp, NULL, &dpool));
-    VkDescriptorSet sets[4];
-    VkDescriptorSetAllocateInfo da = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 4, .pSetLayouts = layouts };
+    VkDescriptorSet sets[5];
+    VkDescriptorSetAllocateInfo da = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = set_count, .pSetLayouts = layouts };
     CHECK(vkAllocateDescriptorSets(device, &da, sets));
 
     static VkDescriptorBufferInfo word_info[NBUF];
@@ -770,12 +838,65 @@ static void test_sets(int late) {
     record_draw(cb);
     printf("draw_ms: %.2f\n", run(cb));
     ok &= check_draw();
+    if (benching) {
+        /* The small set of a pass: the image and the buffer of pass 0. */
+        const VkWriteDescriptorSet own_writes[2] = {
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[4], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &picture_info[own_picture(own_slot(0))] },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[4], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &word_info[own_words(own_slot(0))] } };
+        vkUpdateDescriptorSets(device, 2, own_writes, 0, NULL);
+        VkPipeline own_pipeline = compute_of("pass", spv_own, sizeof spv_own, "cs_own", layout, NULL);
+        VkPipeline big_pipeline = compute_of("long_program", spv_big, sizeof spv_big, "cs_big", layout, NULL);
+        double recorded[BENCH_ROUNDS], ran[BENCH_ROUNDS];
+
+        cb = begin();
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, big_pipeline);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 5, sets, 0, NULL);
+        vkCmdPushConstants(cb, layout, range.stageFlags, 0, 16, counts);
+        vkCmdDispatch(cb, 1, 1, 1);
+        printf("long_program_first_run_ms: %.2f\n", run(cb));
+        ok &= check_big();
+
+        /* Each draw is told its number and has one set bound again; each pass likewise. */
+        for (int round = 0; round < BENCH_ROUNDS; round++) {
+            cb = begin();
+            double t0 = now_ms();
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 4, sets, 0, NULL);
+            vkCmdPushConstants(cb, layout, range.stageFlags, 0, 16, counts);
+            bench_pass(cb);
+            for (uint32_t d = 0; d < BENCH_DRAWS; d++) {
+                vkCmdPushConstants(cb, layout, range.stageFlags, 12, 4, &d);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &sets[1], 0, NULL);
+                vkCmdDraw(cb, 3, 1, 0, 0);
+            }
+            vkCmdEndRendering(cb);
+            recorded[round] = now_ms() - t0;
+            ran[round] = run(cb);
+        }
+        bench_say("draws", BENCH_DRAWS, recorded, ran);
+        for (int round = 0; round < BENCH_ROUNDS; round++) {
+            cb = begin();
+            double t0 = now_ms();
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, own_pipeline);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 5, sets, 0, NULL);
+            vkCmdPushConstants(cb, layout, range.stageFlags, 0, 16, counts);
+            for (uint32_t k = 0; k < BENCH_PASSES; k++) {
+                uint32_t pass = k % OWN_PASSES;
+                vkCmdPushConstants(cb, layout, range.stageFlags, 12, 4, &pass);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 4, 1, &sets[4], 0, NULL);
+                vkCmdDispatch(cb, 1, 1, 1);
+            }
+            recorded[round] = now_ms() - t0;
+            ran[round] = run(cb);
+        }
+        bench_say("passes", BENCH_PASSES, recorded, ran);
+        finish(ok ? "PASS" : "FAIL", "benches through descriptor sets");
+    }
     finish(ok ? "PASS" : "FAIL", "%u descriptors through descriptor sets%s", NBUF + NIMG + 1 + 2, late ? ", written after they were bound" : "");
 }
 
 /* ---- descriptor heaps ---- */
 
-enum heap_mode { HEAP_CONST, HEAP_PUSH, HEAP_FAR, HEAP_MIXED, HEAP_EMBEDDED, HEAP_OWN };
+enum heap_mode { HEAP_CONST, HEAP_PUSH, HEAP_FAR, HEAP_MIXED, HEAP_EMBEDDED, HEAP_OWN, HEAP_BENCH };
 
 static VkDescriptorSetAndBindingMappingEXT constant_mapping(uint32_t set, uint32_t offset, uint32_t stride) {
     VkDescriptorSetAndBindingMappingEXT m = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT, .descriptorSet = set, .firstBinding = 0, .bindingCount = 1,
@@ -889,7 +1010,7 @@ static void test_heap(enum heap_mode mode) {
     CHECK(vkWriteResourceDescriptorsEXT(device, NIMG + NBUF + 1, infos, where));
     VkHostAddressRangeEXT sampler_where[2] = { { sampler_host + at_samplers, sampler_size }, { sampler_host + at_samplers + sampler_size, sampler_size } };
     CHECK(vkWriteSamplerDescriptorsEXT(device, 2, sampler_info, sampler_where));
-    if (mode == HEAP_OWN) {
+    if (mode == HEAP_OWN || mode == HEAP_BENCH) {
         static VkResourceDescriptorInfoEXT own[2 * OWN_PASSES];
         static VkHostAddressRangeEXT own_where[2 * OWN_PASSES];
         for (uint32_t q = 0; q < OWN_PASSES; q++) {
@@ -953,25 +1074,80 @@ static void test_heap(enum heap_mode mode) {
     printf("pushed_bytes: %u\n", push_bytes);
     if (broken == 2) bind.reservedRangeOffset = heap_size + 4096;
 
+    /* The small set of a pass: [image][buffer] at the slot whose number is pushed. */
+    VkDescriptorSetAndBindingMappingEXT own_maps[3];
+    own_maps[0] = pushed_mapping(4, own_at, (uint32_t)own_stride);
+    own_maps[0].sourceData.pushIndex.heapOffset = (uint32_t)at_own;
+    own_maps[0].sourceData.pushIndex.heapArrayStride = (uint32_t)image_size;
+    own_maps[1] = pushed_mapping(4, own_at, (uint32_t)own_stride);
+    own_maps[1].firstBinding = 1;
+    own_maps[1].sourceData.pushIndex.heapOffset = (uint32_t)(at_own + own_buffer_at);
+    own_maps[1].sourceData.pushIndex.heapArrayStride = (uint32_t)buffer_size;
+    own_maps[2] = compute_maps[2];
+    VkShaderDescriptorSetAndBindingMappingInfoEXT own_info = { .sType = VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT, .mappingCount = 3, .pMappings = own_maps };
+
+    if (mode == HEAP_BENCH) {
+        VkPipeline own_pipeline = compute_of("pass", spv_own, sizeof spv_own, "cs_own", VK_NULL_HANDLE, &own_info);
+        VkShaderDescriptorSetAndBindingMappingInfoEXT big_info = { .sType = VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT, .mappingCount = 2, .pMappings = &own_maps[1] };
+        VkPipeline big_pipeline = compute_of("long_program", spv_big, sizeof spv_big, "cs_big", VK_NULL_HANDLE, &big_info);
+        double recorded[BENCH_ROUNDS], ran[BENCH_ROUNDS];
+        pushed[own_at / 4] = own_slot(0);
+
+        VkCommandBuffer cb = begin();
+        vkCmdBindSamplerHeapEXT(cb, &bind_samplers);
+        vkCmdBindResourceHeapEXT(cb, &bind);
+        vkCmdPushDataEXT(cb, &push);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, big_pipeline);
+        vkCmdDispatch(cb, 1, 1, 1);
+        printf("long_program_first_run_ms: %.2f\n", run(cb));
+        int ok = check_big();
+
+        /* Each draw is told its number and its table by two pushes of 4 bytes; each pass likewise. */
+        for (int round = 0; round < BENCH_ROUNDS; round++) {
+            cb = begin();
+            double t0 = now_ms();
+            vkCmdBindSamplerHeapEXT(cb, &bind_samplers);
+            vkCmdBindResourceHeapEXT(cb, &bind);
+            vkCmdPushDataEXT(cb, &push);
+            bench_pass(cb);
+            for (uint32_t d = 0; d < BENCH_DRAWS; d++) {
+                VkPushDataInfoEXT number = { .sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, .offset = 12, .data = { &d, 4 } };
+                VkPushDataInfoEXT table = { .sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, .offset = images_at, .data = { &pushed[images_at / 4], 4 } };
+                vkCmdPushDataEXT(cb, &number);
+                vkCmdPushDataEXT(cb, &table);
+                vkCmdDraw(cb, 3, 1, 0, 0);
+            }
+            vkCmdEndRendering(cb);
+            recorded[round] = now_ms() - t0;
+            ran[round] = run(cb);
+        }
+        bench_say("draws", BENCH_DRAWS, recorded, ran);
+        for (int round = 0; round < BENCH_ROUNDS; round++) {
+            cb = begin();
+            double t0 = now_ms();
+            vkCmdBindSamplerHeapEXT(cb, &bind_samplers);
+            vkCmdBindResourceHeapEXT(cb, &bind);
+            vkCmdPushDataEXT(cb, &push);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, own_pipeline);
+            for (uint32_t k = 0; k < BENCH_PASSES; k++) {
+                uint32_t pass = k % OWN_PASSES, slot_of_pass = own_slot(pass);
+                VkPushDataInfoEXT number = { .sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, .offset = 12, .data = { &pass, 4 } };
+                VkPushDataInfoEXT which = { .sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, .offset = own_at, .data = { &slot_of_pass, 4 } };
+                vkCmdPushDataEXT(cb, &number);
+                vkCmdPushDataEXT(cb, &which);
+                vkCmdDispatch(cb, 1, 1, 1);
+            }
+            recorded[round] = now_ms() - t0;
+            ran[round] = run(cb);
+        }
+        bench_say("passes", BENCH_PASSES, recorded, ran);
+        finish(ok ? "PASS" : "FAIL", "benches through heaps");
+    }
+
     if (mode == HEAP_OWN) {
         /* Sixteen passes of one pipeline. Each is told its number and which set is its own
          * by two small pushes; the heaps and the rest of the pushed data stay as they are. */
-        VkDescriptorSetAndBindingMappingEXT own_maps[3];
-        own_maps[0] = pushed_mapping(4, own_at, (uint32_t)own_stride);
-        own_maps[0].sourceData.pushIndex.heapOffset = (uint32_t)at_own;
-        own_maps[0].sourceData.pushIndex.heapArrayStride = (uint32_t)image_size;
-        own_maps[1] = pushed_mapping(4, own_at, (uint32_t)own_stride);
-        own_maps[1].firstBinding = 1;
-        own_maps[1].sourceData.pushIndex.heapOffset = (uint32_t)(at_own + own_buffer_at);
-        own_maps[1].sourceData.pushIndex.heapArrayStride = (uint32_t)buffer_size;
-        own_maps[2] = compute_maps[2];
-        VkShaderDescriptorSetAndBindingMappingInfoEXT own_info = { .sType = VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT, .mappingCount = 3, .pMappings = own_maps };
-        VkPipelineCreateFlags2CreateInfo heap_flag = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, .flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT };
-        VkComputePipelineCreateInfo c = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .pNext = &heap_flag,
-            .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &own_info, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                       .module = module_of(spv_own, sizeof spv_own), .pName = "cs_own" } };
-        VkPipeline own_pipeline;
-        CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &c, NULL, &own_pipeline));
+        VkPipeline own_pipeline = compute_of("pass", spv_own, sizeof spv_own, "cs_own", VK_NULL_HANDLE, &own_info);
         VkCommandBuffer cb = begin();
         vkCmdBindSamplerHeapEXT(cb, &bind_samplers);
         vkCmdBindResourceHeapEXT(cb, &bind);
@@ -1014,7 +1190,7 @@ static void test_heap(enum heap_mode mode) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc != 3) {
-        fprintf(stderr, "usage: vkprobe <library> info|sets|sets-late|heap-const|heap-push|heap-far|heap-mixed|heap-embedded|heap-own\n");
+        fprintf(stderr, "usage: vkprobe <library> info|sets|sets-late|heap-const|heap-push|heap-far|heap-mixed|heap-embedded|heap-own|bench-sets|bench-heap\n");
         return 2;
     }
     test_name = argv[2];
@@ -1034,6 +1210,8 @@ int main(int argc, char **argv) {
     if (strcmp(test_name, "heap-mixed") == 0) { open_device(1); test_heap(HEAP_MIXED); }
     if (strcmp(test_name, "heap-embedded") == 0) { open_device(1); test_heap(HEAP_EMBEDDED); }
     if (strcmp(test_name, "heap-own") == 0) { open_device(1); test_heap(HEAP_OWN); }
+    if (strcmp(test_name, "bench-sets") == 0) { benching = 1; open_device(0); test_sets(0); }
+    if (strcmp(test_name, "bench-heap") == 0) { benching = 1; open_device(1); test_heap(HEAP_BENCH); }
     fprintf(stderr, "unknown test %s\n", test_name);
     return 2;
 }

@@ -65,6 +65,8 @@ Two things can go wrong here:
 | `metal ...` | a Metal buffer laid over the program's own pages, with no copy, from an x86-64 and from an arm64 process |
 | `vulkan ...` | extensions, features and limits of each driver; then 1027 descriptors used by one compute pass and one draw, through descriptor sets (control, also with update-after-bind) and through descriptor heaps (typed tables, one mixed table, a sampler embedded in the pipeline, a null descriptor, small per-pass sets picked by a pushed index, a million-slot heap), each result compared with values computed on the CPU |
 
+The `bench` parts time things instead of checking them: 8000 small draws and 1000 small compute passes through each Vulkan driver and through Metal directly, the build of one long shader both ways, and a few CPU loops built for x86-64 and for arm64. They tell what a driver or Rosetta adds.
+
 Each test runs in its own process and is stopped after a time limit, so a hang shows up as `HANG` in the report and the rest still runs.
 
 ## For developers

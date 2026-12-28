@@ -21,6 +21,7 @@ emit() { # name profile entry
     printf '#include <stdint.h>\n\n'
     emit spv_compute cs_6_0 cs_main
     emit spv_own cs_6_0 cs_own
+    emit spv_big cs_6_0 cs_big
     emit spv_vertex vs_6_0 vs_main
     emit spv_pixel ps_6_0 ps_main
     emit spv_pixel_fixed ps_6_0 ps_fixed
